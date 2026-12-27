@@ -50,7 +50,7 @@ pub(crate) struct ContractOriginRequest {
 pub(crate) fn encode_host_label(contract: &ContractInstanceId) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let bytes = contract.as_bytes();
-    let mut out = String::with_capacity((bytes.len() * 8 + 4) / 5);
+    let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
     let mut buf: u32 = 0;
     let mut bits: u32 = 0;
     for &b in bytes {
@@ -217,7 +217,7 @@ async fn contract_origin_middleware(mut req: Request, next: Next) -> Response {
     let absolute_authority_matches = req
         .uri()
         .authority()
-        .map_or(true, |a| a.as_str().eq_ignore_ascii_case(&raw_host));
+        .is_none_or(|a| a.as_str().eq_ignore_ascii_case(&raw_host));
     if !loopback || has_forwarding_header(req.headers()) || !absolute_authority_matches {
         return (StatusCode::FORBIDDEN, "contract origins are local-only").into_response();
     }
