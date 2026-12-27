@@ -465,6 +465,16 @@ endpoint precedence, the `OTEL_*` variables honored, and per-instrument notes
 and operator-facing configuration is in
 [`docs/otel-metrics.md`](docs/otel-metrics.md).
 
+## Contract origins (`<base32-id>.localhost`)
+
+Local (non-hosted) nodes serve web contracts top-level on their own origin at
+`http://<base32(contract-instance-id)>.localhost:<port>/` — no shell, no
+iframe. `server/contract_origins.rs` rewrites clean paths into contract space
+and binds WebSocket identity from the Host; details and limitations are in
+[`docs/contract-origins.md`](docs/contract-origins.md). Hosted mode and
+custom domains still use the shell/iframe path, and permission prompts have
+no contract-origin UI yet.
+
 ## External Resources
 
 - API docs: https://docs.rs/freenet

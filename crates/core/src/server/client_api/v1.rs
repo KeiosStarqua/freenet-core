@@ -115,6 +115,9 @@ async fn web_home_v1(
         extensions.get::<crate::server::custom_domains::CustomDomainRequest>(),
         handoff_sources,
         extensions.get::<super::hosted_admission::HostedAdmission>(),
+        extensions
+            .get::<crate::server::contract_origins::ContractOriginRequest>()
+            .copied(),
     )
     .await
 }
@@ -152,6 +155,9 @@ async fn web_subpages_v1(
         extensions.get::<crate::server::custom_domains::CustomDomainRequest>(),
         handoff_sources,
         extensions.get::<super::hosted_admission::HostedAdmission>(),
+        extensions
+            .get::<crate::server::contract_origins::ContractOriginRequest>()
+            .copied(),
     )
     .await
 }

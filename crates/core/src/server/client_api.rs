@@ -19,7 +19,8 @@ use crate::client_events::{ClientEventsProxy, ClientId, OpenRequest};
 use crate::server::HostCallbackResult;
 
 use super::{
-    ApiVersion, AuthToken, ClientConnection, errors::WebSocketApiError, home_page, path_handlers,
+    ApiVersion, AuthToken, ClientConnection, contract_origins::ContractOriginRequest,
+    errors::WebSocketApiError, home_page, path_handlers,
 };
 
 /// Content-Security-Policy served with the shell (outer) page of any Freenet
@@ -136,6 +137,26 @@ fn sandbox_csp_for_origin(origin: &str) -> String {
     format!(
         "{CONTRACT_CONTENT_SANDBOX_CSP}; default-src {origin} 'unsafe-inline' 'unsafe-eval' blob: data:; connect-src {origin} blob: data:"
     )
+}
+
+/// Content-Security-Policy for a contract served top-level on its own origin
+/// (`<base32-id>.localhost`). No `sandbox` directive: the origin itself is the
+/// isolation boundary. Contract origins are local-only (no forwarding
+/// headers), so the origin is derived straight from the Host header.
+fn contract_origin_csp(headers: &axum::http::HeaderMap) -> Option<axum::http::HeaderValue> {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && !h.starts_with('['))?;
+    let origin = format!("http://{host}");
+    let ws_origin = format!("ws://{host}");
+    let csp = format!(
+        "default-src {origin} 'unsafe-inline' 'unsafe-eval' blob: data:; \
+         connect-src {origin} {ws_origin} blob: data:; \
+         worker-src {origin} blob: data:; frame-ancestors 'none'"
+    );
+    axum::http::HeaderValue::from_str(&csp).ok()
 }
 
 /// Derive the browser-facing origin to interpolate into the sandbox CSP from
@@ -667,7 +688,12 @@ async fn web_home(
     custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
     handoff_sources: &[String],
     admission: Option<&hosted_admission::HostedAdmission>,
+    contract_origin: Option<ContractOriginRequest>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
+    if let Some(origin) = contract_origin {
+        return render_contract_origin_document(key, &config, None, rs, &req_headers, origin).await;
+    }
+
     // Check if this is the sandboxed iframe requesting its content
     let is_sandbox = query_string
         .as_ref()
@@ -985,7 +1011,22 @@ async fn web_subpages(
     custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
     handoff_sources: &[String],
     admission: Option<&hosted_admission::HostedAdmission>,
+    contract_origin: Option<ContractOriginRequest>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
+    if let Some(origin) = contract_origin {
+        if is_html_page(&last_path) {
+            return render_contract_origin_document(
+                key,
+                config,
+                Some(&last_path),
+                request_sender,
+                &req_headers,
+                origin,
+            )
+            .await;
+        }
+    }
+
     let is_sandbox = query_string
         .as_ref()
         .map(|qs| qs.split('&').any(|p| p == "__sandbox=1"))
@@ -1079,6 +1120,24 @@ async fn web_subpages(
         Ok(r) => r.into_response(),
         Err(e) => e.into_response(),
     };
+    if contract_origin.is_some() {
+        // Top-level contract origin: assets are same-origin, so no wildcard
+        // CORS and no sandbox CSP. The contract's own origin is the boundary.
+        response.headers_mut().insert(
+            axum::http::header::X_CONTENT_TYPE_OPTIONS,
+            axum::http::HeaderValue::from_static("nosniff"),
+        );
+        response.headers_mut().insert(
+            axum::http::header::X_FRAME_OPTIONS,
+            axum::http::HeaderValue::from_static("DENY"),
+        );
+        if let Some(csp) = contract_origin_csp(&req_headers) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::CONTENT_SECURITY_POLICY, csp);
+        }
+        return Ok(response);
+    }
     add_sandbox_cors_headers(&mut response);
     // Everything served from here is contract-authored, so it is sandboxed
     // unconditionally: the node decides its origin, not whichever context
@@ -1108,6 +1167,55 @@ async fn web_subpages(
         axum::http::header::CONTENT_SECURITY_POLICY,
         axum::http::HeaderValue::from_static(sandbox_csp),
     );
+    Ok(response)
+}
+
+/// Serves a contract HTML page directly on the contract's own origin: mints
+/// and registers a contract-scoped token (for apps that read
+/// `window.__FREENET_AUTH_TOKEN__`), then returns the raw page with the
+/// contract-origin CSP.
+#[allow(clippy::too_many_arguments)]
+async fn render_contract_origin_document(
+    key: String,
+    config: &Config,
+    sub_path: Option<&str>,
+    rs: HttpClientApiRequest,
+    req_headers: &axum::http::HeaderMap,
+    origin: ContractOriginRequest,
+) -> Result<axum::response::Response, WebSocketApiError> {
+    let Ok(instance_id) = ContractInstanceId::from_base58(&key) else {
+        return Ok((axum::http::StatusCode::NOT_FOUND, "Not found").into_response());
+    };
+    if instance_id != origin.contract {
+        return Ok((axum::http::StatusCode::NOT_FOUND, "Not found").into_response());
+    }
+    let token = AuthToken::generate();
+    let resp = path_handlers::serve_contract_origin_document(
+        key,
+        sub_path,
+        token.as_str(),
+        rs,
+        &config.webapp_cache,
+    )
+    .await?;
+    // The token is only for apps that read `window.__FREENET_AUTH_TOKEN__`:
+    // WebSocket identity on a contract host is bound from the Host, so it is
+    // deliberately NOT registered in `origin_contracts` (no map churn and no
+    // reusable node-wide credential).
+    let mut response = resp.into_response();
+    response.headers_mut().insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    if let Some(csp) = contract_origin_csp(req_headers) {
+        response
+            .headers_mut()
+            .insert(axum::http::header::CONTENT_SECURITY_POLICY, csp);
+    }
     Ok(response)
 }
 
@@ -1157,7 +1265,7 @@ fn redirect_to_shell_root(
 /// `web_home`'s sandbox branch, bypassing shell generation; `authToken`
 /// is the shell's auth credential, which must only come from
 /// `AuthToken::generate()` and never from an attacker-supplied URL.
-pub(super) fn build_canonical_shell_url(
+pub(in crate::server) fn build_canonical_shell_url(
     key: &str,
     api_version: ApiVersion,
     sub_path: Option<&str>,
@@ -2520,6 +2628,7 @@ mod tests {
                     None,
                     &[],
                     None,
+                    None,
                 )
                 .await
                 .map(|_| ())
@@ -2560,6 +2669,7 @@ mod tests {
             None,
             &[],
             None,
+            None,
         )
         .await
         .expect("sandbox document load must redirect, not error");
@@ -2585,6 +2695,7 @@ mod tests {
             None,
             None,
             &[],
+            None,
             None,
         )
         .await;
@@ -2632,6 +2743,7 @@ mod tests {
             None,
             &[],
             None,
+            None,
         )
         .await
         .expect("a refused shell is a response, not an error");
@@ -2655,6 +2767,7 @@ mod tests {
             None,
             None,
             &[],
+            None,
             None,
         )
         .await
@@ -2758,6 +2871,7 @@ mod tests {
                             None,
                             &[],
                             admission,
+                            None,
                         )
                         .await
                     }
@@ -2784,6 +2898,7 @@ mod tests {
                             None,
                             &[],
                             admission,
+                            None,
                         )
                         .await
                     }
@@ -3964,6 +4079,7 @@ mod tests {
             None,
             &[],
             None,
+            None,
         )
         .await
         .expect("web_subpages must convert the inner error into a response, not propagate it");
@@ -4048,6 +4164,7 @@ mod tests {
                     None,
                     None,
                     &[],
+                    None,
                     None,
                 )
                 .await

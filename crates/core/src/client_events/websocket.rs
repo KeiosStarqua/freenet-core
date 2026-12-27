@@ -1277,6 +1277,9 @@ pub(crate) struct UpgradeTokenSource {
     /// its token as the grant subprotocol; such an upgrade is opened only for
     /// a grant bound to that origin.
     pub(crate) extension: Option<ExtensionUpgrade>,
+    /// Set when the request arrived on a contract-origin host
+    /// (`<base32-id>.localhost`); the Host then binds the connection identity.
+    pub(crate) contract_origin: Option<ContractInstanceId>,
 }
 
 /// Prefix of the WebSocket subprotocol that carries a browser extension's
@@ -1429,6 +1432,18 @@ async fn connection_info(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
 
+    let contract_origin = req
+        .extensions()
+        .get::<crate::server::contract_origins::ContractOriginRequest>()
+        .copied();
+    if is_ws_upgrade && contract_origin.is_some() && hosted_mode.0 {
+        return (
+            StatusCode::FORBIDDEN,
+            "contract origins are not served on a hosted node",
+        )
+            .into_response();
+    }
+
     let mut extension_upgrade: Option<ExtensionUpgrade> = None;
     if is_ws_upgrade {
         if let Some(origin) = req.headers().get(axum::http::header::ORIGIN) {
@@ -1452,46 +1467,69 @@ async fn connection_info(
                             return (StatusCode::FORBIDDEN, reason).into_response();
                         }
                     }
-                } else
-                // A browser always sends `Origin` on a WebSocket handshake.
-                // Accept only when the ORIGIN is trusted: a loopback origin
-                // (any port; a local dev server is a local process that could
-                // open the socket without a browser anyway), a same-IP literal
-                // on a private/allowed-CIDR Host, or an origin whose authority
-                // equals an allowed Host. The
-                // shell page opens the real socket on behalf of the sandboxed
-                // iframe, so the node's own UI never needs `Origin: null`,
-                // and `null` is refused. Non-browser clients send no Origin and
-                // are not affected. Same decision as the permission endpoints.
-                if !crate::server::client_api::is_origin_trusted(
-                    req.headers(),
-                    origin_str,
-                    Some(&allowed_hosts),
-                    Some(&allowed_source_cidrs),
-                ) {
-                    let host_header = req
-                        .headers()
-                        .get(axum::http::header::HOST)
-                        .and_then(|h| h.to_str().ok());
-                    let forwarded_proto = req
-                        .headers()
-                        .get("x-forwarded-proto")
-                        .and_then(|h| h.to_str().ok());
-                    tracing::warn!(
-                        origin = origin_str,
-                        host = ?host_header,
-                        forwarded_proto = ?forwarded_proto,
-                        "Rejected WebSocket connection: Origin not trusted"
-                    );
-                    return (
-                        StatusCode::FORBIDDEN,
-                        "WebSocket connections from this origin are not allowed",
-                    )
-                        .into_response();
+                } else {
+                    // A browser always sends `Origin` on a WebSocket handshake.
+                    // Accept only when the ORIGIN is trusted: a loopback origin
+                    // (any port; a local dev server is a local process that could
+                    // open the socket without a browser anyway), a same-IP literal
+                    // on a private/allowed-CIDR Host, or an origin whose authority
+                    // equals an allowed Host. The
+                    // shell page opens the real socket on behalf of the sandboxed
+                    // iframe, so the node's own UI never needs `Origin: null`,
+                    // and `null` is refused. Non-browser clients send no Origin and
+                    // are not affected. Same decision as the permission endpoints.
+                    let origin_allowed = if contract_origin.is_some() {
+                        // A contract origin must match its own Host exactly; the
+                        // broad loopback-origin trust of `is_origin_trusted` (any
+                        // localhost port) is not enough here.
+                        crate::server::contract_origins::origin_matches_contract_host(
+                            req.headers(),
+                            origin_str,
+                        )
+                    } else {
+                        crate::server::client_api::is_origin_trusted(
+                            req.headers(),
+                            origin_str,
+                            Some(&allowed_hosts),
+                            Some(&allowed_source_cidrs),
+                        ) || crate::server::contract_origins::origin_matches_contract_host(
+                            req.headers(),
+                            origin_str,
+                        )
+                    };
+                    if !origin_allowed {
+                        let host_header = req
+                            .headers()
+                            .get(axum::http::header::HOST)
+                            .and_then(|h| h.to_str().ok());
+                        let forwarded_proto = req
+                            .headers()
+                            .get("x-forwarded-proto")
+                            .and_then(|h| h.to_str().ok());
+                        tracing::warn!(
+                            origin = origin_str,
+                            host = ?host_header,
+                            forwarded_proto = ?forwarded_proto,
+                            "Rejected WebSocket connection: Origin not trusted"
+                        );
+                        return (
+                            StatusCode::FORBIDDEN,
+                            "WebSocket connections from this origin are not allowed",
+                        )
+                            .into_response();
+                    }
                 }
             } else {
                 return (StatusCode::BAD_REQUEST, "Invalid Origin header").into_response();
             }
+        } else if contract_origin.is_some() {
+            // Browsers always send Origin on WebSocket upgrades; a contract
+            // origin without one is not a browser page of this contract.
+            return (
+                StatusCode::FORBIDDEN,
+                "WebSocket connections to a contract origin require an Origin header",
+            )
+                .into_response();
         }
     }
 
@@ -1653,6 +1691,7 @@ async fn connection_info(
     req.extensions_mut().insert(UpgradeTokenSource {
         from_header: token_from_header,
         extension: extension_upgrade,
+        contract_origin: contract_origin.map(|o| o.contract),
     });
     req.extensions_mut().insert(user_context);
     req.extensions_mut().insert(connection_scope);
@@ -1710,6 +1749,9 @@ async fn websocket_commands(
     headers: axum::http::HeaderMap,
 ) -> Response {
     let app_grants = app_grants.map(|Extension(g)| g);
+    let contract_origin = token_source
+        .as_ref()
+        .and_then(|Extension(source)| source.contract_origin);
     // A browser extension's upgrade (#6861) is decided FIRST, before the
     // hosted-node and admission checks and before the upgrade, so every
     // refusal is a plain 403 the extension can see. The same gate as a
@@ -1836,7 +1878,23 @@ async fn websocket_commands(
         let mut live_grant: Option<LiveGrantGuard> = None;
         // Get the data we need from the DashMap
         // Track whether a token was provided but is invalid (stale/expired)
-        let (auth_and_instance, token_check) = if let Some((token, grant)) = extension_grant {
+        let (auth_and_instance, token_check) = if let Some(origin_contract) = contract_origin {
+            // Contract-origin host: the Host header (origin gate already
+            // checked in `connection_info`) is authoritative. Keep the app's
+            // page token when it belongs to this contract, else use an
+            // ephemeral token that is never registered; identity comes from
+            // `origin_contract` either way.
+            let token = auth_token
+                .as_ref()
+                .filter(|t| {
+                    origin_contracts
+                        .get(*t)
+                        .is_some_and(|entry| entry.contract_id == origin_contract)
+                })
+                .cloned()
+                .unwrap_or_else(AuthToken::generate);
+            (Some((token, origin_contract)), TokenCheck::Valid)
+        } else if let Some((token, grant)) = extension_grant {
             // A browser extension's grant (#6861), resolved before the
             // upgrade. From here on it is a native grant connection.
             live_grant = Some(grant.guard);
@@ -5431,6 +5489,7 @@ mod tests {
         let source = UpgradeTokenSource {
             from_header: false,
             extension: Some(upgrade),
+            contract_origin: None,
         };
         let dbg = format!("{source:?}");
         assert!(!dbg.contains("SecretToken123"), "{dbg}");

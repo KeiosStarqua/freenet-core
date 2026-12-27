@@ -8,6 +8,7 @@
 
 pub(crate) mod app_packaging;
 pub(crate) mod client_api;
+pub(crate) mod contract_origins;
 pub(crate) mod custom_domains;
 pub(crate) mod errors;
 mod home_page;
@@ -979,6 +980,13 @@ async fn serve_client_api_in_impl(
     let router = match custom_domains {
         Some(custom) => custom_domains::wrap_router(router, custom),
         None => router,
+    };
+    // Origin-per-contract `<base32-id>.localhost` hosts. Off in hosted mode
+    // until per-origin identity replaces the shell's per-user token model.
+    let router = if config.hosted_mode {
+        router
+    } else {
+        contract_origins::wrap_router(router)
     };
     let router = apply_outer_layers(router, !config.address.is_loopback(), allowed_source_cidrs);
 

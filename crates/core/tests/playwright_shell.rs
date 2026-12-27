@@ -213,6 +213,34 @@ fn website_init(config_home: &Path, key_name: &str) -> anyhow::Result<String> {
     Ok(key)
 }
 
+/// Decode the base58 contract key printed by `fdev` to its 32-byte instance id
+/// and encode it as the lowercase unpadded RFC 4648 base32 host label the
+/// contract-origin router expects.
+fn contract_origin_label(key: &str) -> anyhow::Result<String> {
+    let bytes = bs58::decode(key).into_vec()?;
+    anyhow::ensure!(
+        bytes.len() == 32,
+        "contract key decoded to {} bytes, expected 32",
+        bytes.len()
+    );
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut out = String::with_capacity(52);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in &bytes {
+        buf = (buf << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[((buf >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHABET[((buf << (5 - bits)) & 31) as usize] as char);
+    }
+    Ok(out)
+}
+
 /// Run `fdev --node-url <ws_url> website publish <fixture> --key <name>`.
 ///
 /// Like `fdev_publish_observed` in `fdev_publish_e2e.rs`, a non-zero exit is
@@ -312,6 +340,8 @@ enum SpecSet {
     BusyPage,
     /// `@ipv6-loopback` specs, run by [`ipv6_loopback_shell_via_playwright`].
     Ipv6Loopback,
+    /// `@contract-origin` specs, run by [`contract_origin_via_playwright`].
+    ContractOrigin,
 }
 
 /// Run `npx playwright test` against the shell URL. Assumes deps + browsers are
@@ -340,13 +370,14 @@ fn run_playwright_with(
         .args(match specs {
             SpecSet::NotHosted => [
                 "--grep-invert",
-                "@hosted|@custom-domain|@identity-handoff|@busy-page|@ipv6-loopback",
+                "@hosted|@custom-domain|@identity-handoff|@busy-page|@ipv6-loopback|@contract-origin",
             ],
             SpecSet::Hosted => ["--grep", "@hosted"],
             SpecSet::CustomDomain => ["--grep", "@custom-domain"],
             SpecSet::IdentityHandoff => ["--grep", "@identity-handoff"],
             SpecSet::BusyPage => ["--grep", "@busy-page"],
             SpecSet::Ipv6Loopback => ["--grep", "@ipv6-loopback"],
+            SpecSet::ContractOrigin => ["--grep", "@contract-origin"],
         })
         .status()
         .map_err(|e| anyhow::anyhow!("failed to spawn `npx playwright test` in {dir:?}: {e}"))?;
@@ -1091,6 +1122,114 @@ async fn identity_handoff_via_playwright() -> anyhow::Result<()> {
         })
         .await??;
         drop(proxy);
+        Ok(())
+    }
+    .await;
+    node.stop().await;
+    result
+}
+
+/// Poll the contract-origin root on loopback with the contract Host header
+/// (so the harness needs no `*.localhost` resolver) until it returns the
+/// fixture directly, without a shell iframe.
+async fn wait_for_contract_origin(port: u16, host: &str, within: Duration) -> anyhow::Result<bool> {
+    let deadline = std::time::Instant::now() + within;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let url = format!("http://127.0.0.1:{port}/");
+    while std::time::Instant::now() < deadline {
+        match client
+            .get(&url)
+            .header(reqwest::header::HOST, host)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let body = resp.text().await.unwrap_or_default();
+                if body.contains("Freenet shell smoke-test fixture") && !body.contains("<iframe") {
+                    return Ok(true);
+                }
+                tracing::debug!(
+                    "contract origin 200 but body not ready yet ({} bytes)",
+                    body.len()
+                );
+            }
+            Ok(resp) => tracing::debug!("contract origin not ready: HTTP {}", resp.status()),
+            Err(e) => tracing::debug!("contract origin request errored: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Ok(false)
+}
+
+// ---------------------------------------------------------------------------
+// Contract-origin pass
+// ---------------------------------------------------------------------------
+
+/// A web contract served top-level on its own `<base32-id>.localhost` origin
+/// in all three engines.
+///
+/// Bound to `127.0.0.1` rather than the varied `127.x.y.1` loopback the
+/// `#[freenet_test]` harness uses, because browsers resolve `*.localhost` to
+/// `127.0.0.1` (RFC 6761). Runs the `@contract-origin` specs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn contract_origin_via_playwright() -> anyhow::Result<()> {
+    if !playwright_enabled() {
+        tracing::warn!(
+            "{PLAYWRIGHT_ENV} not set: skipping the contract-origin pass without \
+             booting a node."
+        );
+        return Ok(());
+    }
+    let data_dir = tempfile::tempdir()?;
+    let key = freenet::dev_tool::TransportKeypair::new();
+    let keypair_path = data_dir.path().join("private.pem");
+    key.save(&keypair_path)?;
+    key.public().save(data_dir.path().join("public.pem"))?;
+    let config_home = tempfile::tempdir()?;
+    let contract_key = website_init(config_home.path(), FIXTURE_KEY_NAME)?;
+    let node = StandaloneNode::start(data_dir.path(), &keypair_path, false, None, |ws| {
+        ws.address = Some(std::net::Ipv4Addr::LOCALHOST.into())
+    })
+    .await?;
+
+    let result = async {
+        let ws_url = format!(
+            "ws://127.0.0.1:{}/v1/contract/command?encodingProtocol=native",
+            node.ws_port
+        );
+        let shell_url = format!(
+            "http://127.0.0.1:{}/v1/contract/web/{contract_key}/",
+            node.ws_port
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            website_publish_observed(config_home.path(), &ws_url, FIXTURE_KEY_NAME);
+            if wait_for_shell(&shell_url, Duration::from_secs(20)).await? {
+                break;
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "the fixture never published on the local node"
+            );
+        }
+
+        let label = contract_origin_label(&contract_key)?;
+        let host = format!("{label}.localhost:{}", node.ws_port);
+        anyhow::ensure!(
+            wait_for_contract_origin(node.ws_port, &host, Duration::from_secs(120)).await?,
+            "contract origin never served at http://{host}/"
+        );
+        let url = format!("http://{host}/");
+        tokio::task::spawn_blocking(move || {
+            run_playwright_with(
+                &url,
+                SpecSet::ContractOrigin,
+                &[("FREENET_CONTRACT_ORIGIN_URL", url.clone())],
+            )
+        })
+        .await??;
         Ok(())
     }
     .await;

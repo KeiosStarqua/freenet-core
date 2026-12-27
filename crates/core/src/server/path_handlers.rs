@@ -3542,13 +3542,81 @@ pub(super) async fn serve_sandbox_content(
     sandbox_content_body(&path, &key, api_version, page).await
 }
 
-/// Reads a contract HTML page, rewrites paths, and injects the WebSocket shim
-/// and navigation interceptor.
+/// How a contract HTML page is delivered to the browser.
+enum ContractHtmlMode<'a> {
+    /// Opaque-origin iframe: rewrite root-relative assets and inject the shell
+    /// shims (WebSocket bridge, navigation, title, geolocation).
+    Sandboxed,
+    /// Contract-origin top-level document: the app talks to the node directly
+    /// on its own origin, so no shims are injected. The shell-minted auth
+    /// token is exposed as `window.__FREENET_AUTH_TOKEN__` for apps that read
+    /// it; the WebSocket identity itself is bound from the Host header.
+    DirectOrigin { token: &'a str },
+}
+
+/// Reads a contract HTML page for the sandboxed iframe, rewrites paths, and
+/// injects the WebSocket shim and navigation interceptor.
 async fn sandbox_content_body(
     path: &Path,
     contract_key: &str,
     api_version: ApiVersion,
     page: &str,
+) -> Result<axum::response::Response, WebSocketApiError> {
+    contract_html_body(
+        path,
+        contract_key,
+        api_version,
+        page,
+        ContractHtmlMode::Sandboxed,
+    )
+    .await
+}
+
+/// Serves a contract HTML page as a top-level document on the contract's own
+/// origin (`<base32-id>.localhost`). No iframe and no shell bridge.
+#[instrument(level = "debug", skip(request_sender, cache))]
+pub(super) async fn serve_contract_origin_document(
+    key: String,
+    sub_path: Option<&str>,
+    token: &str,
+    request_sender: HttpClientApiRequest,
+    cache: &WebappCache,
+) -> Result<axum::response::Response, WebSocketApiError> {
+    let page = sub_path.unwrap_or("index.html");
+    let instance_id =
+        ContractInstanceId::from_base58(&key).map_err(|err| WebSocketApiError::InvalidParam {
+            error_cause: format!("{err}"),
+        })?;
+    if has_escaping_component(Path::new(page)) {
+        return Err(WebSocketApiError::InvalidParam {
+            error_cause: "Path traversal not allowed".to_string(),
+        });
+    }
+    // Same document-navigation fetch policy as `contract_home`: an explicit
+    // navigation is not bounded by the speculative-subresource lane.
+    ensure_contract_cached(instance_id, &request_sender, None, cache).await?;
+    note_cache_access(cache, instance_id).await;
+    CONTRACT_CACHE_REFRESH.insert(instance_id, Instant::now());
+    let path = cache.entry_dir(&instance_id);
+    if !path.exists() {
+        return Ok(asset_not_found_response());
+    }
+    contract_html_body(
+        &path,
+        &key,
+        ApiVersion::V1,
+        page,
+        ContractHtmlMode::DirectOrigin { token },
+    )
+    .await
+}
+
+async fn contract_html_body(
+    path: &Path,
+    contract_key: &str,
+    api_version: ApiVersion,
+    page: &str,
+    mode: ContractHtmlMode<'_>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     // Sanitize the page path to prevent directory traversal and absolute paths.
     // Path::join with an absolute path replaces the base entirely on Unix, and a
@@ -3644,26 +3712,37 @@ async fn sandbox_content_body(
         error_cause: format!("{err}"),
     })?;
 
-    // Rewrite root-relative asset paths so they resolve under the contract's web prefix.
-    // Dioxus generates paths like /./assets/app.js which browsers normalize to /assets/app.js
-    // (root-relative). These bypass the /v1/contract/web/{key}/ prefix and 404.
-    let version_prefix = api_version.prefix();
-    let prefix = format!("/{version_prefix}/contract/web/{contract_key}/");
-    body = body.replace("\"/./", &format!("\"{prefix}"));
-    body = body.replace("'/./", &format!("'{prefix}"));
+    let injected_scripts = match mode {
+        ContractHtmlMode::Sandboxed => {
+            // Rewrite root-relative asset paths so they resolve under the contract's web prefix.
+            // Dioxus generates paths like /./assets/app.js which browsers normalize to /assets/app.js
+            // (root-relative). These bypass the /v1/contract/web/{key}/ prefix and 404.
+            let version_prefix = api_version.prefix();
+            let prefix = format!("/{version_prefix}/contract/web/{contract_key}/");
+            body = body.replace("\"/./", &format!("\"{prefix}"));
+            body = body.replace("'/./", &format!("'{prefix}"));
 
-    // Inject the WebSocket shim, navigation interceptor, title sync and
-    // geolocation shim before the first `</head>` (before <body> scripts, after any
-    // script in <head>). The shim overrides window.WebSocket so that
-    // wasm-bindgen routes connections through the shell page's bridge. The
-    // interceptor catches <a> clicks AND overrides programmatic window.open,
-    // routing both through postMessage for multi-page navigation without a
-    // sandbox-inheriting popup (#4645). The title sync forwards this page's
-    // <title> to the shell so the browser tab reflects it. The geolocation
-    // shim routes navigator.geolocation through the shell's per-app consent.
-    let injected_scripts = format!(
-        "<script>{WEBSOCKET_SHIM_JS}</script><script>{NAVIGATION_INTERCEPTOR_JS}</script><script>{TITLE_SYNC_JS}</script><script>{GEOLOCATION_SHIM_JS}</script>"
-    );
+            // Inject the WebSocket shim, navigation interceptor, title sync and
+            // geolocation shim before the first `</head>` (before <body> scripts, after any
+            // script in <head>). The shim overrides window.WebSocket so that
+            // wasm-bindgen routes connections through the shell page's bridge. The
+            // interceptor catches <a> clicks AND overrides programmatic window.open,
+            // routing both through postMessage for multi-page navigation without a
+            // sandbox-inheriting popup (#4645). The title sync forwards this page's
+            // <title> to the shell so the browser tab reflects it. The geolocation
+            // shim routes navigator.geolocation through the shell's per-app consent.
+            format!(
+                "<script>{WEBSOCKET_SHIM_JS}</script><script>{NAVIGATION_INTERCEPTOR_JS}</script><script>{TITLE_SYNC_JS}</script><script>{GEOLOCATION_SHIM_JS}</script>"
+            )
+        }
+        ContractHtmlMode::DirectOrigin { token } => {
+            // Top-level on the contract's own origin: the app reaches the node
+            // directly on this host, so no shims. Root-relative `/./assets/...`
+            // resolves to `/assets/...`, which this origin's router rewrites into
+            // contract space. The token is base58 (alphanumeric only).
+            format!("<script>window.__FREENET_AUTH_TOKEN__ = \"{token}\";</script>")
+        }
+    };
     if let Some(pos) = body.find("</head>") {
         body.insert_str(pos, &injected_scripts);
     } else if let Some(pos) = body.find("<body") {
