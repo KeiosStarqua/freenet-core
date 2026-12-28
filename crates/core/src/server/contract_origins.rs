@@ -28,14 +28,22 @@
 //!   `/v1` routes) are not reachable through a contract host: only
 //!   `/v{1,2}/contract/command` passes through, and every other path is
 //!   rewritten into this contract's own web space.
+//! - Contract origins are validated before routing or any backend work: one
+//!   canonical 52-character base32 label, strict Host/authority agreement,
+//!   unambiguous paths, Fetch Metadata on document navigations, and bounded
+//!   per-contract/global admission limits.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-use axum::extract::{ConnectInfo, Request};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use dashmap::DashMap;
 use freenet_stdlib::prelude::ContractInstanceId;
+use tokio::time::Instant;
 
 /// Request extension marking a request that arrived on a contract-origin host.
 #[derive(Clone, Copy, Debug)]
@@ -46,7 +54,6 @@ pub(crate) struct ContractOriginRequest {
 /// Encode a contract instance id as a hostname label (RFC 4648 base32,
 /// lowercase, no padding). 32 bytes -> 52 characters, within the 63-char DNS
 /// label limit and case-insensitive as DNS requires.
-#[allow(dead_code)] // hostname helper for tests and future link generation
 pub(crate) fn encode_host_label(contract: &ContractInstanceId) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let bytes = contract.as_bytes();
@@ -68,7 +75,6 @@ pub(crate) fn encode_host_label(contract: &ContractInstanceId) -> String {
 }
 
 /// Full contract-origin hostname (without port).
-#[allow(dead_code)] // hostname helper for tests and future link generation
 pub(crate) fn contract_origin_host(contract: &ContractInstanceId) -> String {
     format!("{}.localhost", encode_host_label(contract))
 }
@@ -105,42 +111,90 @@ fn decode_label(label: &str) -> Option<ContractInstanceId> {
     Some(ContractInstanceId::new(out))
 }
 
-/// Split a Host header value into (lowercased name, optional port digits),
-/// rejecting anything that is not a plain hostname[:port].
-fn split_host_port(raw: &str) -> Option<(String, Option<String>)> {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower.contains('/') || lower.contains('@') {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContractAuthority {
+    contract: ContractInstanceId,
+    /// Explicit port from the authority, if present. Omitted means port 80.
+    port: Option<u16>,
+}
+
+impl ContractAuthority {
+    fn effective_port(self) -> u16 {
+        self.port.unwrap_or(80)
+    }
+}
+
+/// Strictly parse `<one 52-char base32 label>.localhost[:port]`.
+///
+/// Rejects extra labels, a trailing dot, percent escapes, whitespace, userinfo,
+/// non-canonical padding bits, and ports that are empty, non-numeric, zero, or
+/// out of `u16` range.
+fn parse_contract_authority(raw: &str) -> Option<ContractAuthority> {
+    if raw.is_empty() || !raw.is_ascii() {
         return None;
     }
-    match lower.rsplit_once(':') {
+    if raw.bytes().any(|b| {
+        b.is_ascii_control()
+            || b.is_ascii_whitespace()
+            || matches!(b, b'/' | b'\\' | b'@' | b'%' | b'?' | b'#' | b'[' | b']')
+    }) {
+        return None;
+    }
+    let (name_raw, port) = match raw.rsplit_once(':') {
         Some((name, port)) => {
             if name.is_empty()
                 || name.contains(':')
                 || port.is_empty()
                 || !port.bytes().all(|b| b.is_ascii_digit())
-                || port.parse::<u16>().is_err()
             {
                 return None;
             }
-            Some((name.to_string(), Some(port.to_string())))
+            let parsed = port.parse::<u16>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            (name, Some(parsed))
         }
-        None => Some((lower, None)),
+        None => (raw, None),
+    };
+    let name = name_raw.to_ascii_lowercase();
+    let label = name.strip_suffix(".localhost")?;
+    if label.len() != 52 {
+        return None;
     }
+    if label
+        .bytes()
+        .any(|b| !matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+    {
+        return None;
+    }
+    let contract = decode_label(label)?;
+    // Re-encoding is the canonicality check: this catches any non-zero padding
+    // bits that `decode_label` might have accepted and any alternate encoding.
+    if encode_host_label(&contract) != label {
+        return None;
+    }
+    Some(ContractAuthority { contract, port })
 }
 
 /// If `host_header` names a contract origin (`<base32>.localhost[:port]`),
 /// return the contract it identifies.
 pub(crate) fn contract_for_host(host_header: &str) -> Option<ContractInstanceId> {
-    let (name, _port) = split_host_port(host_header)?;
-    let label = name.strip_suffix(".localhost")?;
-    if label.is_empty() || label.contains('.') {
-        return None;
-    }
-    decode_label(label)
+    parse_contract_authority(host_header).map(|authority| authority.contract)
+}
+
+/// Whether `raw` looks like an attempted contract host (so a malformed one
+/// must be rejected rather than falling through to the node router).
+fn looks_like_contract_host(raw: &str) -> bool {
+    let base = raw.split(':').next().unwrap_or(raw).to_ascii_lowercase();
+    base.ends_with(".localhost") || base.ends_with(".localhost.")
 }
 
 /// Whether `origin` is exactly the same origin as the request's Host on a
 /// contract-origin host. Used by the WebSocket upgrade Origin gate.
+///
+/// Both sides are parsed with the canonical contract-origin parser, so a
+/// matching contract is required and omitted ports are compared as port 80.
 pub(crate) fn origin_matches_contract_host(headers: &axum::http::HeaderMap, origin: &str) -> bool {
     let mut hosts = headers.get_all(header::HOST).iter();
     let (Some(raw_host), None) = (hosts.next(), hosts.next()) else {
@@ -149,30 +203,115 @@ pub(crate) fn origin_matches_contract_host(headers: &axum::http::HeaderMap, orig
     let Ok(raw_host) = raw_host.to_str() else {
         return false;
     };
-    if contract_for_host(raw_host).is_none() {
+    let Some(host) = parse_contract_authority(raw_host) else {
         return false;
-    }
+    };
     let Some(authority) = origin.strip_prefix("http://") else {
         return false;
     };
-    if authority.contains('/') {
+    let Some(origin_authority) = parse_contract_authority(authority) else {
         return false;
-    }
-    authority.eq_ignore_ascii_case(raw_host.trim())
+    };
+    origin_authority.contract == host.contract
+        && origin_authority.effective_port() == host.effective_port()
 }
 
-fn has_forwarding_header(headers: &axum::http::HeaderMap) -> bool {
+fn has_forwarding_header(headers: &HeaderMap) -> bool {
     headers.keys().any(|k| {
         let k = k.as_str();
         k == "forwarded" || k == "x-real-ip" || k.starts_with("x-forwarded-")
     })
 }
 
-fn is_document_navigation(headers: &axum::http::HeaderMap) -> bool {
+fn is_document_navigation(headers: &HeaderMap) -> bool {
     headers
         .get("sec-fetch-dest")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("document"))
+}
+
+/// Validate a raw request path once, before routing or rewriting.
+///
+/// Query is deliberately not inspected here; authorization only uses the path.
+fn validate_request_path(path: &str) -> Result<(), &'static str> {
+    if !path.starts_with('/') {
+        return Err("path must be origin-form");
+    }
+    if path.contains('\\') || path.contains('\0') {
+        return Err("backslash or NUL in path");
+    }
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("malformed percent escape");
+            }
+            let hi = hex_nibble(bytes[i + 1]).ok_or("malformed percent escape")?;
+            let lo = hex_nibble(bytes[i + 2]).ok_or("malformed percent escape")?;
+            let decoded = (hi << 4) | lo;
+            if decoded == 0
+                || decoded < 0x20
+                || decoded == 0x7f
+                || matches!(decoded, b'/' | b'\\' | b'.')
+            {
+                return Err("encoded forbidden byte");
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    if path.contains("//") {
+        return Err("repeated slash");
+    }
+    if path.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err("dot segment");
+    }
+    Ok(())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+const INERT_DENIED_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Blocked</title></head><body><p>This request was blocked by the local node's origin policy.</p></body></html>";
+
+/// Node-generated, script-free denial page (no contract code involved).
+fn inert_denied_response() -> Response {
+    let mut resp = (StatusCode::FORBIDDEN, INERT_DENIED_HTML).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        ),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// Fetch Metadata defense in depth. Missing metadata is allowed (curl/tests),
+/// but never confers privilege. Cross-site and same-site are denied; address
+/// bar (`none`) and `same-origin` are allowed. Unknown values fail closed.
+fn fetch_metadata_denied(headers: &HeaderMap) -> bool {
+    let Some(site) = headers.get("sec-fetch-site") else {
+        return false;
+    };
+    let Ok(site) = site.to_str() else {
+        return true;
+    };
+    !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none"))
 }
 
 fn redirect(status: StatusCode, location: &str) -> Response {
@@ -188,42 +327,379 @@ fn redirect(status: StatusCode, location: &str) -> Response {
     }
 }
 
+fn method_not_allowed(allow: &'static str) -> Response {
+    let mut resp = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    resp.headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static(allow));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn upgrade_required() -> Response {
+    let mut resp = StatusCode::UPGRADE_REQUIRED.into_response();
+    resp.headers_mut()
+        .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn rate_limited(retry_after_secs: u64) -> Response {
+    let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
+    let retry = retry_after_secs.max(1);
+    if let Ok(value) = HeaderValue::from_str(&retry.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+}
+
+/// Admission limiter configuration. Defaults are deliberately generous for a
+/// single local user while still bounding distinct-key floods.
+#[derive(Clone, Copy, Debug)]
+struct LimiterConfig {
+    per_contract_burst: f64,
+    per_contract_refill_per_sec: f64,
+    global_burst: f64,
+    global_refill_per_sec: f64,
+    max_tracked_contracts: usize,
+    pending_upgrades_per_contract: usize,
+    pending_upgrades_global: usize,
+}
+
+impl Default for LimiterConfig {
+    fn default() -> Self {
+        Self {
+            per_contract_burst: 256.0,
+            per_contract_refill_per_sec: 128.0,
+            global_burst: 2048.0,
+            global_refill_per_sec: 1024.0,
+            max_tracked_contracts: 4096,
+            pending_upgrades_per_contract: 4,
+            pending_upgrades_global: 32,
+        }
+    }
+}
+
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+    last_seen: Instant,
+}
+
+impl TokenBucket {
+    fn new(now: Instant, burst: f64) -> Self {
+        Self {
+            tokens: burst,
+            last_refill: now,
+            last_seen: now,
+        }
+    }
+
+    fn refill_and_take(&mut self, now: Instant, rate: f64, burst: f64) -> Result<(), u64> {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * rate).min(burst);
+            self.last_refill = now;
+        }
+        self.last_seen = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            Ok(())
+        } else {
+            let wait_secs = if rate > 0.0 {
+                (1.0 - self.tokens) / rate
+            } else {
+                1.0
+            };
+            Err(wait_secs.ceil().max(1.0) as u64)
+        }
+    }
+}
+
+struct ContractState {
+    bucket: TokenBucket,
+    pending_upgrades: usize,
+}
+
+/// Bounded per-contract and global admission state.
+///
+/// The contract map is capped at `max_tracked_contracts`; when full, the
+/// least-recently-used batch is evicted (entries are refreshed on every
+/// request, so reject-at-cap would let incumbents starve newcomers).
+struct OriginLimiter {
+    config: LimiterConfig,
+    contracts: DashMap<ContractInstanceId, ContractState>,
+    global: Mutex<TokenBucket>,
+    global_pending: AtomicUsize,
+}
+
+struct PendingUpgradeGuard {
+    limiter: Arc<OriginLimiter>,
+    contract: ContractInstanceId,
+}
+
+impl Drop for PendingUpgradeGuard {
+    fn drop(&mut self) {
+        if let Some(mut entry) = self.limiter.contracts.get_mut(&self.contract) {
+            entry.pending_upgrades = entry.pending_upgrades.saturating_sub(1);
+        }
+        self.limiter.global_pending.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl OriginLimiter {
+    fn new(config: LimiterConfig) -> Self {
+        let now = Instant::now();
+        Self {
+            config,
+            contracts: crate::util::compact_dashmap(),
+            global: Mutex::new(TokenBucket::new(now, config.global_burst)),
+            global_pending: AtomicUsize::new(0),
+        }
+    }
+
+    fn lock_global(&self) -> std::sync::MutexGuard<'_, TokenBucket> {
+        match self.global.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn evict_if_full(&self) {
+        if self.contracts.len() < self.config.max_tracked_contracts {
+            return;
+        }
+        let mut candidates: Vec<(ContractInstanceId, Instant)> = self
+            .contracts
+            .iter()
+            .filter(|entry| entry.value().pending_upgrades == 0)
+            .map(|entry| (*entry.key(), entry.value().bucket.last_seen))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        candidates.sort_by_key(|(_, last_seen)| *last_seen);
+        let batch = (self.config.max_tracked_contracts / 8).max(1);
+        for (key, _) in candidates.into_iter().take(batch) {
+            self.contracts
+                .remove_if(&key, |_, state| state.pending_upgrades == 0);
+        }
+    }
+
+    fn admit_request(&self, contract: &ContractInstanceId) -> Result<(), u64> {
+        let now = Instant::now();
+        let per_contract = if let Some(mut entry) = self.contracts.get_mut(contract) {
+            entry.bucket.refill_and_take(
+                now,
+                self.config.per_contract_refill_per_sec,
+                self.config.per_contract_burst,
+            )
+        } else {
+            self.evict_if_full();
+            let mut entry = self
+                .contracts
+                .entry(*contract)
+                .or_insert_with(|| ContractState {
+                    bucket: TokenBucket::new(now, self.config.per_contract_burst),
+                    pending_upgrades: 0,
+                });
+            entry.bucket.refill_and_take(
+                now,
+                self.config.per_contract_refill_per_sec,
+                self.config.per_contract_burst,
+            )
+        };
+        if let Err(retry_after) = per_contract {
+            return Err(retry_after);
+        }
+        let mut global = self.lock_global();
+        global.refill_and_take(
+            now,
+            self.config.global_refill_per_sec,
+            self.config.global_burst,
+        )
+    }
+
+    /// Bounded concurrent-upgrade admission (4 per contract, 32 globally by
+    /// default). The guard is held only for the handshake response; active
+    /// session caps are a later WebSocket integration point.
+    fn begin_upgrade(
+        self: &Arc<Self>,
+        contract: ContractInstanceId,
+    ) -> Result<PendingUpgradeGuard, u64> {
+        let now = Instant::now();
+        if !self.contracts.contains_key(&contract) {
+            self.evict_if_full();
+        }
+        let mut entry = self
+            .contracts
+            .entry(contract)
+            .or_insert_with(|| ContractState {
+                bucket: TokenBucket::new(now, self.config.per_contract_burst),
+                pending_upgrades: 0,
+            });
+        if entry.pending_upgrades >= self.config.pending_upgrades_per_contract {
+            return Err(1);
+        }
+        let added = self
+            .global_pending
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < self.config.pending_upgrades_global).then_some(current + 1)
+            })
+            .is_ok();
+        if !added {
+            return Err(1);
+        }
+        entry.pending_upgrades += 1;
+        drop(entry);
+        Ok(PendingUpgradeGuard {
+            limiter: Arc::clone(self),
+            contract,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct MiddlewareState {
+    expected_port: Option<u16>,
+    limiter: Arc<OriginLimiter>,
+}
+
 /// Wrap the assembled router so contract-origin hosts are recognised before
 /// route matching (the same outer-fallback pattern custom domains use, since
 /// ordinary `Router::layer` middleware runs after routing).
+///
+/// This back-compatible entry point pins no port, so any valid contract port
+/// in `Host` is accepted and redirects preserve that validated port. Production
+/// wiring should use [`wrap_router_with_expected_port`].
 pub(crate) fn wrap_router(inner: axum::Router) -> axum::Router {
-    axum::Router::new()
-        .fallback_service(inner)
-        .layer(axum::middleware::from_fn(contract_origin_middleware))
+    wrap_router_with_expected_port(inner, None)
 }
 
-async fn contract_origin_middleware(mut req: Request, next: Next) -> Response {
+/// Like [`wrap_router`], but pins the listener's expected port.
+///
+/// When `expected_port` is `Some(port)`, a contract `Host` is accepted only if
+/// its effective port equals `port` (omitted means 80). Redirects are built
+/// from the parsed target contract id and this configured port, never from
+/// user-supplied authority text.
+///
+/// Wiring for `server.rs`: replace `contract_origins::wrap_router(router)` with
+/// `contract_origins::wrap_router_with_expected_port(router, Some(port))` where
+/// `port` is the actual bound HTTP listener port (`config.port`, or the
+/// pre-bound listener's `local_addr().port()` when `pre_bound` is used). Keep
+/// `wrap_router` only for tests/back-compat.
+pub(crate) fn wrap_router_with_expected_port(
+    inner: axum::Router,
+    expected_port: Option<u16>,
+) -> axum::Router {
+    wrap_router_with_limits(inner, expected_port, LimiterConfig::default())
+}
+
+fn wrap_router_with_limits(
+    inner: axum::Router,
+    expected_port: Option<u16>,
+    limits: LimiterConfig,
+) -> axum::Router {
+    let state = MiddlewareState {
+        expected_port,
+        limiter: Arc::new(OriginLimiter::new(limits)),
+    };
+    axum::Router::new()
+        .fallback_service(inner)
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            contract_origin_middleware,
+        ))
+}
+
+async fn contract_origin_middleware(
+    State(state): State<MiddlewareState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     let mut hosts = req.headers().get_all(header::HOST).iter();
     let raw_host = match (hosts.next(), hosts.next()) {
-        (Some(h), None) => h.to_str().ok().map(str::to_string),
-        _ => None,
+        (Some(h), None) => match h.to_str() {
+            Ok(value) => value.to_string(),
+            Err(_) => return (StatusCode::BAD_REQUEST, "invalid Host header").into_response(),
+        },
+        (None, _) => return (StatusCode::BAD_REQUEST, "missing Host header").into_response(),
+        (Some(_), Some(_)) => {
+            return (StatusCode::BAD_REQUEST, "repeated Host header").into_response();
+        }
     };
-    let Some(raw_host) = raw_host else {
-        return next.run(req).await;
+    if raw_host.is_empty() {
+        return (StatusCode::BAD_REQUEST, "empty Host header").into_response();
+    }
+    let authority = match parse_contract_authority(&raw_host) {
+        Some(authority) => authority,
+        None => {
+            if looks_like_contract_host(&raw_host) {
+                return (StatusCode::BAD_REQUEST, "invalid contract origin").into_response();
+            }
+            // Not a contract origin (node UI, custom domain, etc.).
+            return next.run(req).await;
+        }
     };
-    let Some(contract) = contract_for_host(&raw_host) else {
-        return next.run(req).await;
-    };
+
+    if let Some(expected) = state.expected_port {
+        if authority.effective_port() != expected {
+            return (StatusCode::BAD_REQUEST, "contract origin port mismatch").into_response();
+        }
+    }
 
     let loopback = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .is_some_and(|ci| ci.0.ip().to_canonical().is_loopback());
-    let absolute_authority_matches = req
-        .uri()
-        .authority()
-        .is_none_or(|a| a.as_str().eq_ignore_ascii_case(&raw_host));
-    if !loopback || has_forwarding_header(req.headers()) || !absolute_authority_matches {
+    if !loopback || has_forwarding_header(req.headers()) {
         return (StatusCode::FORBIDDEN, "contract origins are local-only").into_response();
     }
 
-    let key = contract.to_string();
+    if let Some(uri_authority) = req.uri().authority() {
+        let matches = parse_contract_authority(uri_authority.as_str()).is_some_and(|parsed| {
+            parsed.contract == authority.contract
+                && parsed.effective_port() == authority.effective_port()
+        });
+        let scheme_ok = req
+            .uri()
+            .scheme_str()
+            .is_none_or(|scheme| scheme.eq_ignore_ascii_case("http"));
+        if !matches || !scheme_ok {
+            return (
+                StatusCode::BAD_REQUEST,
+                "request target authority does not match Host",
+            )
+                .into_response();
+        }
+    }
+
     let path = req.uri().path().to_string();
+    if let Err(reason) = validate_request_path(&path) {
+        return (StatusCode::BAD_REQUEST, reason).into_response();
+    }
+    if fetch_metadata_denied(req.headers()) {
+        return inert_denied_response();
+    }
+
+    let contract = authority.contract;
+    if let Err(retry_after) = state.limiter.admit_request(&contract) {
+        return rate_limited(retry_after);
+    }
+
+    let key = contract.to_string();
     let query = req
         .uri()
         .query()
@@ -233,9 +709,21 @@ async fn contract_origin_middleware(mut req: Request, next: Next) -> Response {
     // The client API WebSocket stays at its normal path; the host binds it to
     // this contract in `connection_info`/`websocket_commands`.
     if path == "/v1/contract/command" || path == "/v2/contract/command" {
+        if req.method() != Method::GET {
+            return method_not_allowed("GET");
+        }
+        if !is_websocket_upgrade(req.headers()) {
+            return upgrade_required();
+        }
+        let guard = match state.limiter.begin_upgrade(contract) {
+            Ok(guard) => guard,
+            Err(retry_after) => return rate_limited(retry_after),
+        };
         req.extensions_mut()
             .insert(ContractOriginRequest { contract });
-        return next.run(req).await;
+        let resp = next.run(req).await;
+        drop(guard);
+        return resp;
     }
 
     // Contract-web paths on this origin (e.g. an app that still emits
@@ -248,42 +736,47 @@ async fn contract_origin_middleware(mut req: Request, next: Next) -> Response {
                 None => (rest, None),
             };
             if seg != key {
-                if is_document_navigation(req.headers()) && req.method() == Method::GET {
-                    let (_name, port) = match split_host_port(&raw_host) {
-                        Some(v) => v,
-                        None => return StatusCode::BAD_REQUEST.into_response(),
-                    };
-                    let Ok(canonical) = crate::server::client_api::build_canonical_shell_url(
-                        seg,
-                        crate::server::ApiVersion::V1,
-                        tail,
-                        req.uri().query(),
-                    ) else {
-                        return (StatusCode::NOT_FOUND, "Not found").into_response();
-                    };
-                    let Ok(target) = ContractInstanceId::from_base58(seg) else {
-                        return (StatusCode::NOT_FOUND, "Not found").into_response();
-                    };
-                    let prefix = format!("/v1/contract/web/{seg}/");
-                    let rest = canonical.strip_prefix(&prefix).unwrap_or_default();
-                    let host = contract_origin_host(&target);
-                    let authority = match port {
-                        Some(p) => format!("{host}:{p}"),
-                        None => host,
-                    };
-                    return redirect(StatusCode::FOUND, &format!("http://{authority}/{rest}"));
+                // Cross-contract references: only a user-initiated top-level
+                // document navigation may follow the redirect; resource loads
+                // (scripts, images, fetches, frames) are denied, never redirected.
+                if !(is_document_navigation(req.headers()) && req.method() == Method::GET) {
+                    return (StatusCode::NOT_FOUND, "Not found").into_response();
                 }
-                return (StatusCode::NOT_FOUND, "Not found").into_response();
+                let Ok(target) = ContractInstanceId::from_base58(seg) else {
+                    return (StatusCode::NOT_FOUND, "Not found").into_response();
+                };
+                let Ok(canonical) = crate::server::client_api::build_canonical_shell_url(
+                    seg,
+                    crate::server::ApiVersion::V1,
+                    tail,
+                    req.uri().query(),
+                ) else {
+                    return (StatusCode::NOT_FOUND, "Not found").into_response();
+                };
+                let prefix = format!("/v1/contract/web/{seg}/");
+                let rest = canonical.strip_prefix(&prefix).unwrap_or_default();
+                let host = contract_origin_host(&target);
+                let redirect_port = match state.expected_port {
+                    Some(port) => Some(port),
+                    None => authority.port,
+                };
+                let authority_text = match redirect_port {
+                    Some(port) if port != 80 => format!("{host}:{port}"),
+                    _ => host,
+                };
+                return redirect(
+                    StatusCode::FOUND,
+                    &format!("http://{authority_text}/{rest}"),
+                );
             }
             clean_path = Some(match tail {
-                // Collapse leading slashes/backslashes so a crafted path cannot
-                // become protocol-relative (`//evil`) in the Location header.
-                Some(t) if !t.is_empty() => format!("/{}", t.trim_start_matches(['/', '\\'])),
+                Some(t) if !t.is_empty() => format!("/{t}"),
                 _ => "/".to_string(),
             });
             break;
         }
     }
+
     let new_path = if let Some(clean) = clean_path {
         if req.method() == Method::GET && is_document_navigation(req.headers()) {
             return redirect(StatusCode::PERMANENT_REDIRECT, &format!("{clean}{query}"));
@@ -295,6 +788,10 @@ async fn contract_origin_middleware(mut req: Request, next: Next) -> Response {
         }
         path
     };
+
+    if req.method() != Method::GET && req.method() != Method::HEAD {
+        return method_not_allowed("GET, HEAD");
+    }
 
     let rewritten = format!("/v1/contract/web/{key}{new_path}{query}");
     let mut parts = req.uri().clone().into_parts();
@@ -314,6 +811,7 @@ async fn contract_origin_middleware(mut req: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn id() -> ContractInstanceId {
         let mut bytes = [0u8; 32];
@@ -372,6 +870,87 @@ mod tests {
         );
     }
 
+    #[test]
+    fn host_parsing_rejects_noncanonical_padding_trailing_dot_escapes_and_bad_ports() {
+        let contract = id();
+        let label = encode_host_label(&contract);
+        // Canonical label last char encodes one data bit + four zero padding
+        // bits: switching within the same top bit flips padding bits only.
+        let last = label.as_bytes()[51];
+        let alt = match last {
+            b'a' => 'b',
+            b'q' => 'r',
+            other => {
+                // Keep the top bit and set a low padding bit for any valid char.
+                let alphabet = b"abcdefghijklmnopqrstuvwxyz234567";
+                let idx = alphabet
+                    .iter()
+                    .position(|&c| c == other)
+                    .expect("canonical char is in alphabet");
+                let flipped = idx | 1;
+                alphabet[flipped] as char
+            }
+        };
+        let mut noncanonical = label.clone().into_bytes();
+        noncanonical[51] = alt as u8;
+        let noncanonical = String::from_utf8(noncanonical).unwrap();
+        assert_eq!(
+            contract_for_host(&format!("{noncanonical}.localhost")),
+            None
+        );
+        assert_eq!(
+            contract_for_host(&format!("{label}.localhost.")),
+            None,
+            "trailing dot"
+        );
+        assert_eq!(contract_for_host(&format!("{label}.localhost:7509.")), None);
+        assert_eq!(
+            contract_for_host(&format!("{label}.localhost:")),
+            None,
+            "empty port"
+        );
+        assert_eq!(
+            contract_for_host(&format!("{label}.localhost:0")),
+            None,
+            "port zero"
+        );
+        assert_eq!(
+            contract_for_host(&format!("{label}.localhost:70000")),
+            None,
+            "port overflow"
+        );
+        assert_eq!(
+            contract_for_host(&format!("{label}.localhost:75x9")),
+            None,
+            "non-numeric port"
+        );
+        assert_eq!(
+            contract_for_host(&format!("{label}%2elocalhost")),
+            None,
+            "percent escape in host"
+        );
+        assert_eq!(
+            contract_for_host(&format!("{label}.localhost:7509/path")),
+            None
+        );
+        assert_eq!(contract_for_host(&format!("user@{label}.localhost")), None);
+        let padded = format!("{label}========");
+        assert_eq!(contract_for_host(&format!("{padded}.localhost")), None);
+        assert_eq!(contract_for_host(&format!(" {label}.localhost")), None);
+        assert_eq!(contract_for_host(&format!("{label}.localhost ")), None);
+    }
+
+    #[test]
+    fn expected_port_semantics() {
+        let contract = id();
+        let host = contract_origin_host(&contract);
+        let expected = parse_contract_authority(&format!("{host}:7509")).unwrap();
+        assert_eq!(expected.effective_port(), 7509);
+        let omitted = parse_contract_authority(&host).unwrap();
+        assert_eq!(omitted.effective_port(), 80);
+        assert_eq!(omitted.port, None);
+    }
+
     async fn echo_rewritten(
         uri: axum::http::Uri,
         axum::Extension(origin): axum::Extension<ContractOriginRequest>,
@@ -408,6 +987,20 @@ mod tests {
         (status, String::from_utf8_lossy(&body).into_owned())
     }
 
+    async fn status_headers_and_body(
+        router: &axum::Router,
+        req: axum::http::Request<axum::body::Body>,
+    ) -> (StatusCode, HeaderMap, String) {
+        use tower::ServiceExt;
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, headers, String::from_utf8_lossy(&body).into_owned())
+    }
+
     #[tokio::test]
     async fn middleware_rewrites_content_and_keeps_command_scoped() {
         let contract = id();
@@ -426,11 +1019,10 @@ mod tests {
             format!("/v1/contract/web/{key}/page2.html?x=1|{contract}")
         );
 
-        let (status, body) = status_and_body(
-            &app,
-            loopback_request(Method::GET, "/v1/contract/command", &host),
-        )
-        .await;
+        let mut req = loopback_request(Method::GET, "/v1/contract/command", &host);
+        req.headers_mut()
+            .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        let (status, body) = status_and_body(&app, req).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, format!("/v1/contract/command|{contract}"));
 
@@ -492,8 +1084,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clean_redirect_cannot_become_protocol_relative() {
-        use tower::ServiceExt;
+    async fn cross_contract_redirect_uses_configured_port_not_host_text() {
+        let contract = id();
+        let expected_port = 8080u16;
+        let host = format!("{}:{expected_port}", contract_origin_host(&contract));
+        let other = ContractInstanceId::new([9u8; 32]);
+        let other_host = contract_origin_host(&other);
+        let app = wrap_router_with_expected_port(
+            axum::Router::new().fallback(echo_rewritten),
+            Some(expected_port),
+        );
+
+        let mut req = loopback_request(
+            Method::GET,
+            &format!("/v1/contract/web/{other}/page2?x=1"),
+            &host,
+        );
+        req.headers_mut()
+            .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+        let (status, headers, _) = status_headers_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(
+            headers.get(header::LOCATION).unwrap(),
+            &format!("http://{other_host}:{expected_port}/page2?x=1")
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_double_slash_is_rejected_before_redirect() {
         let contract = id();
         let host = format!("{}:7509", contract_origin_host(&contract));
         let key = contract.to_string();
@@ -506,12 +1124,9 @@ mod tests {
         );
         req.headers_mut()
             .insert("sec-fetch-dest", HeaderValue::from_static("document"));
-        let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::PERMANENT_REDIRECT);
-        assert_eq!(
-            resp.headers().get(header::LOCATION).unwrap(),
-            "/evil.example/x"
-        );
+        let (status, headers, _) = status_headers_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(headers.get(header::LOCATION).is_none());
     }
 
     #[tokio::test]
@@ -556,5 +1171,343 @@ mod tests {
             &format!("http://{host}/path")
         ));
         assert!(!origin_matches_contract_host(&headers, "null"));
+        // Omitted port in Origin is port 80, which must match Host's :7509.
+        assert!(!origin_matches_contract_host(
+            &headers,
+            &format!("http://{}", contract_origin_host(&contract))
+        ));
+    }
+
+    #[tokio::test]
+    async fn expected_port_rejects_wrong_and_omitted_ports() {
+        let contract = id();
+        let host_no_port = contract_origin_host(&contract);
+        let app = wrap_router_with_expected_port(
+            axum::Router::new().fallback(echo_rewritten),
+            Some(7509),
+        );
+
+        let (status, _) = status_and_body(
+            &app,
+            loopback_request(Method::GET, "/a", &format!("{host_no_port}:7509")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = status_and_body(
+            &app,
+            loopback_request(Method::GET, "/a", &format!("{host_no_port}:7508")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) =
+            status_and_body(&app, loopback_request(Method::GET, "/a", &host_no_port)).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "omitted port is 80, not 7509"
+        );
+
+        // Expected port 80 accepts both omitted and explicit :80.
+        let app80 =
+            wrap_router_with_expected_port(axum::Router::new().fallback(echo_rewritten), Some(80));
+        for host in [host_no_port.clone(), format!("{host_no_port}:80")] {
+            let (status, _) =
+                status_and_body(&app80, loopback_request(Method::GET, "/a", &host)).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_or_missing_host_and_absolute_authority_mismatch_are_rejected() {
+        let contract = id();
+        let host = format!("{}:7509", contract_origin_host(&contract));
+        let app = wrap_router(axum::Router::new().fallback(echo_rewritten));
+
+        let mut req = loopback_request(Method::GET, "/", &host);
+        req.headers_mut()
+            .append(header::HOST, HeaderValue::from_str(&host).unwrap());
+        let (status, _) = status_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let mut req = loopback_request(Method::GET, "/", &host);
+        req.headers_mut().remove(header::HOST);
+        let (status, _) = status_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Absolute-form target authority different from Host.
+        let other = ContractInstanceId::new([9u8; 32]);
+        let other_host = format!("{}:7509", contract_origin_host(&other));
+        let req = loopback_request(Method::GET, &format!("http://{other_host}/page"), &host);
+        let (status, _) = status_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Matching absolute-form target is accepted and rewritten.
+        let req = loopback_request(Method::GET, &format!("http://{host}/page?y=2"), &host);
+        let (status, body) = status_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("/v1/contract/web/"));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_and_malformed_paths_are_rejected() {
+        let contract = id();
+        let host = format!("{}:7509", contract_origin_host(&contract));
+        let key = contract.to_string();
+        let app = wrap_router(axum::Router::new().fallback(echo_rewritten));
+
+        assert!(validate_request_path("/a\\b").is_err());
+        assert!(validate_request_path("/a\0b").is_err());
+        assert!(validate_request_path("/a%2fb").is_err());
+        assert!(validate_request_path("/a%5cb").is_err());
+
+        let paths = [
+            format!("/v1/contract/web/{key}//evil.example/x"),
+            "/./x".to_string(),
+            "/../x".to_string(),
+            "/a/./b".to_string(),
+            "/a/../b".to_string(),
+            "/a/..".to_string(),
+            "/%2e%2e/x".to_string(),
+            "/%2f/x".to_string(),
+            "/%2F/x".to_string(),
+            "/%5c/x".to_string(),
+            "/a%00b".to_string(),
+            "/a%zzb".to_string(),
+            "/a%2".to_string(),
+        ];
+        for path in paths {
+            let Ok(mut req) = axum::http::Request::builder()
+                .method(Method::GET)
+                .uri(path.as_str())
+                .header(header::HOST, &host)
+                .body(axum::body::Body::empty())
+            else {
+                continue;
+            };
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50000))));
+            let (status, body) = status_and_body(&app, req).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "path {path}: {body}");
+        }
+
+        // Query data is not part of authorization and survives the rewrite.
+        let (status, body) = status_and_body(
+            &app,
+            loopback_request(Method::GET, "/page?next=/../x//y", &host),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("next=/../x//y"));
+        assert!(body.contains(&contract.to_string()));
+    }
+
+    #[tokio::test]
+    async fn command_path_methods_and_upgrade_requirements() {
+        let contract = id();
+        let host = format!("{}:7509", contract_origin_host(&contract));
+        let app = wrap_router(axum::Router::new().fallback(echo_rewritten));
+
+        // Plain GET without WebSocket upgrade.
+        let (status, _) = status_and_body(
+            &app,
+            loopback_request(Method::GET, "/v1/contract/command", &host),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
+
+        // Non-GET on command path.
+        let mut req = loopback_request(Method::POST, "/v1/contract/command", &host);
+        req.headers_mut()
+            .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        let (status, headers, _) = status_headers_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(headers.get(header::ALLOW).unwrap().to_str().unwrap(), "GET");
+
+        // Unsupported method on a public asset.
+        for method in [Method::POST, Method::PUT, Method::OPTIONS, Method::DELETE] {
+            let (status, headers, _) =
+                status_headers_and_body(&app, loopback_request(method, "/asset.js", &host)).await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(
+                headers.get(header::ALLOW).unwrap().to_str().unwrap(),
+                "GET, HEAD"
+            );
+            assert!(headers.get("access-control-allow-origin").is_none());
+        }
+
+        // HEAD on a public asset passes through.
+        let (status, _) =
+            status_and_body(&app, loopback_request(Method::HEAD, "/asset.js", &host)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn cross_contract_resource_load_is_denied_without_redirect() {
+        let contract = id();
+        let host = format!("{}:7509", contract_origin_host(&contract));
+        let other = ContractInstanceId::new([9u8; 32]);
+        let app = wrap_router(axum::Router::new().fallback(echo_rewritten));
+
+        for dest in ["script", "image", "empty", "iframe"] {
+            let mut req = loopback_request(
+                Method::GET,
+                &format!("/v1/contract/web/{other}/page2"),
+                &host,
+            );
+            req.headers_mut()
+                .insert("sec-fetch-dest", HeaderValue::from_str(dest).unwrap());
+            req.headers_mut()
+                .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+            let (status, headers, body) = status_headers_and_body(&app, req).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "dest {dest}");
+            assert!(headers.get(header::LOCATION).is_none());
+            assert!(!body.contains(&contract.to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_metadata_rejects_cross_site_document_navigation() {
+        let contract = id();
+        let host = format!("{}:7509", contract_origin_host(&contract));
+        let app = wrap_router(axum::Router::new().fallback(echo_rewritten));
+
+        for site in ["cross-site", "same-site", "bogus"] {
+            let mut req = loopback_request(Method::GET, "/page", &host);
+            req.headers_mut()
+                .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+            req.headers_mut()
+                .insert("sec-fetch-site", HeaderValue::from_str(site).unwrap());
+            let (status, headers, body) = status_headers_and_body(&app, req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "site {site}");
+            assert!(headers.get(header::LOCATION).is_none());
+            assert!(
+                headers
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .contains("default-src 'none'")
+            );
+            assert!(!body.contains("<script"));
+        }
+
+        for site in ["none", "same-origin"] {
+            let mut req = loopback_request(Method::GET, "/page", &host);
+            req.headers_mut()
+                .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+            req.headers_mut()
+                .insert("sec-fetch-site", HeaderValue::from_str(site).unwrap());
+            let (status, _) = status_and_body(&app, req).await;
+            assert_eq!(status, StatusCode::OK, "site {site}");
+        }
+
+        // Cross-site resource request is denied too.
+        let mut req = loopback_request(Method::GET, "/asset.js", &host);
+        req.headers_mut()
+            .insert("sec-fetch-dest", HeaderValue::from_static("script"));
+        req.headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        let (status, _) = status_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn limiter_returns_429_with_retry_after_and_recovers() {
+        let contract = id();
+        let host = format!("{}:7509", contract_origin_host(&contract));
+        let limits = LimiterConfig {
+            per_contract_burst: 2.0,
+            per_contract_refill_per_sec: 1.0,
+            global_burst: 100.0,
+            global_refill_per_sec: 100.0,
+            max_tracked_contracts: 16,
+            ..LimiterConfig::default()
+        };
+        let app =
+            wrap_router_with_limits(axum::Router::new().fallback(echo_rewritten), None, limits);
+
+        for _ in 0..2 {
+            let (status, _) =
+                status_and_body(&app, loopback_request(Method::GET, "/a", &host)).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, headers, _) =
+            status_headers_and_body(&app, loopback_request(Method::GET, "/a", &host)).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let retry: u64 = headers
+            .get(header::RETRY_AFTER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(retry >= 1);
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let (status, _) = status_and_body(&app, loopback_request(Method::GET, "/a", &host)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn global_limiter_bounds_flood_of_distinct_contract_keys() {
+        let limits = LimiterConfig {
+            per_contract_burst: 10.0,
+            per_contract_refill_per_sec: 10.0,
+            global_burst: 2.0,
+            global_refill_per_sec: 1.0,
+            max_tracked_contracts: 8,
+            ..LimiterConfig::default()
+        };
+        let app =
+            wrap_router_with_limits(axum::Router::new().fallback(echo_rewritten), None, limits);
+
+        let mut hosts = Vec::new();
+        for n in 0u8..4 {
+            let contract = ContractInstanceId::new([n; 32]);
+            hosts.push(format!("{}:7509", contract_origin_host(&contract)));
+        }
+        let (s0, _) = status_and_body(&app, loopback_request(Method::GET, "/a", &hosts[0])).await;
+        let (s1, _) = status_and_body(&app, loopback_request(Method::GET, "/a", &hosts[1])).await;
+        let (s2, h2, _) =
+            status_headers_and_body(&app, loopback_request(Method::GET, "/a", &hosts[2])).await;
+        assert_eq!(
+            (s0, s1, s2),
+            (
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::TOO_MANY_REQUESTS
+            )
+        );
+        assert!(h2.get(header::RETRY_AFTER).is_some());
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let (s3, _) = status_and_body(&app, loopback_request(Method::GET, "/a", &hosts[3])).await;
+        assert_eq!(s3, StatusCode::OK);
+    }
+
+    #[test]
+    fn pending_upgrade_cap_is_per_contract_and_global() {
+        let limits = LimiterConfig {
+            pending_upgrades_per_contract: 2,
+            pending_upgrades_global: 3,
+            ..LimiterConfig::default()
+        };
+        let limiter = Arc::new(OriginLimiter::new(limits));
+        let a = ContractInstanceId::new([1u8; 32]);
+        let b = ContractInstanceId::new([2u8; 32]);
+
+        let g1 = limiter.begin_upgrade(a).unwrap();
+        let g2 = limiter.begin_upgrade(a).unwrap();
+        assert!(limiter.begin_upgrade(a).is_err(), "per-contract cap");
+
+        let g3 = limiter.begin_upgrade(b).unwrap();
+        assert!(limiter.begin_upgrade(b).is_err(), "global cap");
+
+        drop(g2);
+        assert!(limiter.begin_upgrade(a).is_ok(), "slot freed on drop");
+
+        drop((g1, g3));
     }
 }

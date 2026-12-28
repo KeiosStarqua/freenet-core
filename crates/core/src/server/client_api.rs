@@ -139,10 +139,181 @@ fn sandbox_csp_for_origin(origin: &str) -> String {
     )
 }
 
+/// Pilot rollout flag for the RFC §3 strict contract-origin response policy.
+/// Kept as an environment variable until server config/CLI wiring exists; set
+/// `FREENET_STRICT_CONTRACT_ORIGINS=1|true|yes` (case-insensitive). Read per
+/// call so tests and a future runtime setting stay deterministic and no
+/// process-global cache can pin a value chosen by whichever test ran first.
+pub(crate) const STRICT_CONTRACT_ORIGINS_ENV: &str = "FREENET_STRICT_CONTRACT_ORIGINS";
+
+fn env_flag_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("1")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Whether strict contract-origin responses are enabled (pilot rollout flag).
+pub(crate) fn strict_contract_origins() -> bool {
+    let raw = std::env::var(STRICT_CONTRACT_ORIGINS_ENV).ok();
+    env_flag_enabled(raw.as_deref())
+}
+
+const STRICT_CONTRACT_ORIGINS_PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=(), display-capture=(), usb=(), serial=(), hid=(), bluetooth=(), payment=()";
+
+/// RFC §3 policy: expand every directive to the single CSP emitted for HTML,
+/// assets, and script-capable error responses on contract origins.
+fn strict_contract_origin_csp(
+    contract: &ContractInstanceId,
+    headers: &axum::http::HeaderMap,
+) -> axum::http::HeaderValue {
+    let host = crate::server::contract_origins::contract_origin_host(contract);
+    let mut hosts = headers.get_all(axum::http::header::HOST).iter();
+    let port = match (hosts.next(), hosts.next()) {
+        (Some(raw), None) => raw.to_str().ok().and_then(|raw| {
+            let raw = raw.trim().to_ascii_lowercase();
+            if crate::server::contract_origins::contract_for_host(&raw) != Some(*contract) {
+                return None;
+            }
+            let suffix = raw.strip_prefix(&host)?;
+            if suffix.is_empty() {
+                return Some("80".to_string());
+            }
+            let digits = suffix.strip_prefix(':')?;
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            digits.parse::<u16>().ok().map(|p| p.to_string())
+        }),
+        _ => None,
+    }
+    .unwrap_or_else(|| "80".to_string());
+    let csp = format!(
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; media-src 'self'; connect-src 'self' ws://{host}:{port}; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; frame-ancestors 'none'; worker-src 'none'"
+    );
+    axum::http::HeaderValue::from_str(&csp).unwrap_or_else(|_| {
+        axum::http::HeaderValue::from_static(
+            "default-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        )
+    })
+}
+
+/// Known web asset types may render inline; anything else (an unknown binary
+/// type an executable could be served as) is forced to download instead.
+fn is_inline_safe_contract_content_type(content_type: &str) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mime.starts_with("image/")
+        || mime.starts_with("font/")
+        || mime.starts_with("audio/")
+        || mime.starts_with("video/")
+        || matches!(
+            mime.as_str(),
+            "text/html"
+                | "application/xhtml+xml"
+                | "text/css"
+                | "text/javascript"
+                | "application/javascript"
+                | "application/ecmascript"
+                | "text/ecmascript"
+                | "application/x-javascript"
+                | "application/wasm"
+                | "application/json"
+                | "application/manifest+json"
+                | "application/xml"
+                | "text/xml"
+                | "text/plain"
+                | "text/csv"
+        )
+}
+
+/// Apply the strict RFC §3 response policy from one place. Both the HTML
+/// document and asset branches call this so their headers cannot drift.
+///
+/// Compatibility gaps for strict-mode apps: the CSP has no `'unsafe-inline'`,
+/// `'unsafe-eval'`, `blob:` or `data:` allowances and `worker-src 'none'`, so
+/// apps with inline bootstrap scripts/styles, eval/new Function, blob/data
+/// URLs, workers, or WebAssembly compilation fail until they move to versioned
+/// external scripts and adjust their bundle. Non-strict mode keeps the legacy
+/// CSP and token behavior.
+fn apply_strict_contract_origin_policy(
+    response: &mut axum::response::Response,
+    contract: &ContractInstanceId,
+    req_headers: &axum::http::HeaderMap,
+) {
+    let to_remove: Vec<_> = response
+        .headers()
+        .keys()
+        .filter(|name| {
+            let n = name.as_str();
+            n == "set-cookie"
+                || n == "location"
+                || n.starts_with("access-control-")
+                || n == "content-security-policy-report-only"
+        })
+        .cloned()
+        .collect();
+    for name in to_remove {
+        response.headers_mut().remove(name);
+    }
+
+    let headers = response.headers_mut();
+    headers.remove(axum::http::header::CONTENT_DISPOSITION);
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !is_inline_safe_contract_content_type(content_type) {
+        headers.insert(
+            axum::http::header::CONTENT_DISPOSITION,
+            axum::http::HeaderValue::from_static("attachment"),
+        );
+    }
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        strict_contract_origin_csp(contract, req_headers),
+    );
+    headers.insert(
+        "permissions-policy",
+        axum::http::HeaderValue::from_static(STRICT_CONTRACT_ORIGINS_PERMISSIONS_POLICY),
+    );
+    headers.insert(
+        "cross-origin-opener-policy",
+        axum::http::HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        "cross-origin-resource-policy",
+        axum::http::HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        "referrer-policy",
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+}
+
 /// Content-Security-Policy for a contract served top-level on its own origin
-/// (`<base32-id>.localhost`). No `sandbox` directive: the origin itself is the
-/// isolation boundary. Contract origins are local-only (no forwarding
-/// headers), so the origin is derived straight from the Host header.
+/// (`<base32-id>.localhost`) in non-strict mode. No `sandbox` directive: the
+/// origin itself is the isolation boundary. Strict mode uses
+/// [`strict_contract_origin_csp`] instead and never copies the Host header
+/// blindly.
 fn contract_origin_csp(headers: &axum::http::HeaderMap) -> Option<axum::http::HeaderValue> {
     let host = headers
         .get(axum::http::header::HOST)
@@ -1120,7 +1291,11 @@ async fn web_subpages(
         Ok(r) => r.into_response(),
         Err(e) => e.into_response(),
     };
-    if contract_origin.is_some() {
+    if let Some(origin) = contract_origin {
+        if strict_contract_origins() {
+            apply_strict_contract_origin_policy(&mut response, &origin.contract, &req_headers);
+            return Ok(response);
+        }
         // Top-level contract origin: assets are same-origin, so no wildcard
         // CORS and no sandbox CSP. The contract's own origin is the boundary.
         response.headers_mut().insert(
@@ -1170,10 +1345,10 @@ async fn web_subpages(
     Ok(response)
 }
 
-/// Serves a contract HTML page directly on the contract's own origin: mints
-/// and registers a contract-scoped token (for apps that read
-/// `window.__FREENET_AUTH_TOKEN__`), then returns the raw page with the
-/// contract-origin CSP.
+/// Serves a contract HTML page directly on the contract's own origin. In
+/// non-strict mode it mints a contract-scoped token for apps that read
+/// `window.__FREENET_AUTH_TOKEN__`; in strict mode it mints none and applies
+/// the RFC §3 response policy.
 #[allow(clippy::too_many_arguments)]
 async fn render_contract_origin_document(
     key: String,
@@ -1183,26 +1358,49 @@ async fn render_contract_origin_document(
     req_headers: &axum::http::HeaderMap,
     origin: ContractOriginRequest,
 ) -> Result<axum::response::Response, WebSocketApiError> {
+    let strict = strict_contract_origins();
     let Ok(instance_id) = ContractInstanceId::from_base58(&key) else {
-        return Ok((axum::http::StatusCode::NOT_FOUND, "Not found").into_response());
+        let mut response = (axum::http::StatusCode::NOT_FOUND, "Not found").into_response();
+        if strict {
+            apply_strict_contract_origin_policy(&mut response, &origin.contract, req_headers);
+        }
+        return Ok(response);
     };
     if instance_id != origin.contract {
-        return Ok((axum::http::StatusCode::NOT_FOUND, "Not found").into_response());
+        let mut response = (axum::http::StatusCode::NOT_FOUND, "Not found").into_response();
+        if strict {
+            apply_strict_contract_origin_policy(&mut response, &origin.contract, req_headers);
+        }
+        return Ok(response);
     }
-    let token = AuthToken::generate();
-    let resp = path_handlers::serve_contract_origin_document(
+    let token = if strict {
+        None
+    } else {
+        Some(AuthToken::generate())
+    };
+    let token_str = token.as_ref().map(|t| t.as_str()).unwrap_or("");
+    let resp = match path_handlers::serve_contract_origin_document(
         key,
         sub_path,
-        token.as_str(),
+        token_str,
         rs,
         &config.webapp_cache,
     )
-    .await?;
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) if strict => err.into_response(),
+        Err(err) => return Err(err),
+    };
     // The token is only for apps that read `window.__FREENET_AUTH_TOKEN__`:
     // WebSocket identity on a contract host is bound from the Host, so it is
     // deliberately NOT registered in `origin_contracts` (no map churn and no
-    // reusable node-wide credential).
+    // reusable node-wide credential). Strict mode omits the injection entirely.
     let mut response = resp.into_response();
+    if strict {
+        apply_strict_contract_origin_policy(&mut response, &origin.contract, req_headers);
+        return Ok(response);
+    }
     response.headers_mut().insert(
         axum::http::header::X_CONTENT_TYPE_OPTIONS,
         axum::http::HeaderValue::from_static("nosniff"),
@@ -5335,6 +5533,181 @@ mod tests {
             SHELL_PAGE_CSP.contains("frame-ancestors 'none'"),
             "SHELL_PAGE_CSP must set frame-ancestors 'none': {SHELL_PAGE_CSP}"
         );
+    }
+
+    #[test]
+    fn strict_flag_parser_accepts_only_explicit_truthy_values() {
+        for yes in ["1", "true", "TRUE", "Yes", " yes "] {
+            assert!(
+                env_flag_enabled(Some(yes)),
+                "{yes:?} must enable strict mode"
+            );
+        }
+        for no in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("on"),
+            Some("2"),
+        ] {
+            assert!(!env_flag_enabled(no), "{no:?} must leave strict mode off");
+        }
+    }
+
+    fn strict_policy_fixture(
+        content_type: &str,
+        host: &str,
+    ) -> (
+        axum::response::Response,
+        ContractInstanceId,
+        axum::http::HeaderMap,
+    ) {
+        use freenet_stdlib::prelude::ContractInstanceId;
+        let contract = ContractInstanceId::new([0x42; 32]);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::HOST,
+            axum::http::HeaderValue::from_str(host).unwrap(),
+        );
+        let mut response = axum::http::StatusCode::OK.into_response();
+        response.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_str(content_type).unwrap(),
+        );
+        apply_strict_contract_origin_policy(&mut response, &contract, &headers);
+        (response, contract, headers)
+    }
+
+    #[test]
+    fn strict_contract_origin_policy_emits_rfc3_csp_and_headers() {
+        let contract = ContractInstanceId::new([0x42; 32]);
+        let host = crate::server::contract_origins::contract_origin_host(&contract);
+        let authority = format!("{host}:7509");
+        let (response, _contract, _headers) =
+            strict_policy_fixture("text/html; charset=utf-8", &authority);
+        let headers = response.headers();
+        let expected_csp = format!(
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; media-src 'self'; connect-src 'self' ws://{host}:7509; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; frame-ancestors 'none'; worker-src 'none'"
+        );
+        assert_eq!(
+            headers
+                .get(axum::http::header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_csp.as_str())
+        );
+        for forbidden in ["'unsafe-inline'", "'unsafe-eval'", "blob:", "data:"] {
+            assert!(
+                !expected_csp.contains(forbidden),
+                "strict CSP must not allow {forbidden}"
+            );
+        }
+        let expected = [
+            (
+                "permissions-policy",
+                STRICT_CONTRACT_ORIGINS_PERMISSIONS_POLICY,
+            ),
+            ("cross-origin-opener-policy", "same-origin"),
+            ("cross-origin-resource-policy", "same-origin"),
+            ("x-content-type-options", "nosniff"),
+            ("x-frame-options", "DENY"),
+            ("referrer-policy", "no-referrer"),
+            ("cache-control", "no-store"),
+        ];
+        for (name, value) in expected {
+            assert_eq!(
+                headers.get(name).and_then(|v| v.to_str().ok()),
+                Some(value),
+                "strict header {name}"
+            );
+        }
+        assert!(
+            !headers.contains_key(axum::http::header::CONTENT_DISPOSITION),
+            "HTML documents stay inline under the strict CSP"
+        );
+    }
+
+    #[test]
+    fn strict_contract_origin_policy_derives_csp_from_validated_contract_not_raw_host() {
+        let contract = ContractInstanceId::new([0x42; 32]);
+        let host = crate::server::contract_origins::contract_origin_host(&contract);
+        let mut response = axum::http::StatusCode::OK.into_response();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::HOST,
+            axum::http::HeaderValue::from_static("evil.example:9999"),
+        );
+        apply_strict_contract_origin_policy(&mut response, &contract, &headers);
+        let csp = response
+            .headers()
+            .get(axum::http::header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(csp.contains(&format!("ws://{host}:80")), "{csp}");
+        assert!(!csp.contains("evil.example"), "must never copy Host: {csp}");
+    }
+
+    #[test]
+    fn strict_contract_origin_policy_forces_unknown_binary_types_to_download() {
+        let (response, _c, _h) = strict_policy_fixture("application/octet-stream", "anything:7509");
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some("attachment")
+        );
+
+        let contract = ContractInstanceId::new([0x42; 32]);
+        let host = format!(
+            "{}:7509",
+            crate::server::contract_origins::contract_origin_host(&contract)
+        );
+        let (js, _c, _h) = strict_policy_fixture("application/javascript", &host);
+        assert!(
+            !js.headers()
+                .contains_key(axum::http::header::CONTENT_DISPOSITION)
+        );
+    }
+
+    #[test]
+    fn strict_contract_origin_policy_strips_bundle_headers_and_cors_overrides() {
+        use freenet_stdlib::prelude::ContractInstanceId;
+        let contract = ContractInstanceId::new([0x42; 32]);
+        let host = format!(
+            "{}:7509",
+            crate::server::contract_origins::contract_origin_host(&contract)
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::HOST,
+            axum::http::HeaderValue::from_str(&host).unwrap(),
+        );
+        let mut response = axum::http::StatusCode::OK.into_response();
+        response.headers_mut().insert(
+            axum::http::header::SET_COOKIE,
+            axum::http::HeaderValue::from_static("a=b"),
+        );
+        response.headers_mut().insert(
+            axum::http::header::LOCATION,
+            axum::http::HeaderValue::from_static("https://evil.example/"),
+        );
+        response.headers_mut().insert(
+            axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            axum::http::HeaderValue::from_static("*"),
+        );
+        apply_strict_contract_origin_policy(&mut response, &contract, &headers);
+        for name in [
+            axum::http::header::SET_COOKIE,
+            axum::http::header::LOCATION,
+            axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        ] {
+            assert!(
+                !response.headers().contains_key(name),
+                "strict policy must strip {name}"
+            );
+        }
     }
 
     #[tokio::test]

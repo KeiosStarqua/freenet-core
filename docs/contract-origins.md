@@ -52,6 +52,23 @@ case-insensitive while the base58 contract key is not.
   `/v{1,2}/contract/web/<other>/` navigations are redirected to the target
   contract's own origin (`http://<base32(other)>.localhost:<port>/...`).
 
+## Strict response policy (pilot flag)
+
+`FREENET_STRICT_CONTRACT_ORIGINS=1` (also `true`/`yes`) enables the RFC §3
+response policy for contract-origin documents and assets: a single strict CSP
+(`default-src 'none'`, `script-src 'self'`, `base-uri 'none'`,
+`form-action 'none'`, `frame-ancestors 'none'`, `worker-src 'none'`, …),
+default-deny `Permissions-Policy`, COOP/CORP, `nosniff`, `X-Frame-Options:
+DENY`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. Unknown
+binary content types are served as attachments, and the ambient
+`window.__FREENET_AUTH_TOKEN__` injection is omitted. Default (flag off) keeps
+the previous CSP and token behavior. See
+`freenet-contract-origin-security.md` for the full spec.
+
+`server/contract_security/` holds the PR3 security core (typed operations,
+manifest parsing, single-use tickets, sessions, grants/epochs and rate
+limiters) with unit tests; it is not yet wired to the WebSocket/launcher flow.
+
 ## Known limitations (follow-ups)
 
 - Permission prompts (delegate `RequestUserInput`) and notification consent

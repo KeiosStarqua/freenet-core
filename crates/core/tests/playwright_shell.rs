@@ -1222,12 +1222,41 @@ async fn contract_origin_via_playwright() -> anyhow::Result<()> {
             "contract origin never served at http://{host}/"
         );
         let url = format!("http://{host}/");
+
+        // A second contract on its own origin (same fixture files, another
+        // signing key) for the B01 storage-isolation specs.
+        let key_b = website_init(config_home.path(), SECOND_FIXTURE_KEY_NAME)?;
+        let label_b = contract_origin_label(&key_b)?;
+        let host_b = format!("{label_b}.localhost:{}", node.ws_port);
+        let deadline_b = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            website_publish_observed(config_home.path(), &ws_url, SECOND_FIXTURE_KEY_NAME);
+            if wait_for_contract_origin(node.ws_port, &host_b, Duration::from_secs(20)).await? {
+                break;
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline_b,
+                "second fixture never published on the local node"
+            );
+        }
+        let url_b = format!("http://{host_b}/");
+        let node_origin = format!("http://127.0.0.1:{}/", node.ws_port);
+        let node_shell = shell_url.clone();
+        // FREENET_STRICT_CONTRACT_ORIGINS is read by the node in-process and
+        // inherited by `npx playwright test`; forward it explicitly too so the
+        // child gets it even if that default inheritance ever changes.
+        let strict_env = std::env::var("FREENET_STRICT_CONTRACT_ORIGINS").ok();
         tokio::task::spawn_blocking(move || {
-            run_playwright_with(
-                &url,
-                SpecSet::ContractOrigin,
-                &[("FREENET_CONTRACT_ORIGIN_URL", url.clone())],
-            )
+            let mut env = vec![
+                ("FREENET_CONTRACT_ORIGIN_URL", url.clone()),
+                ("FREENET_CONTRACT_ORIGIN_URL_B", url_b),
+                ("FREENET_NODE_ORIGIN_URL", node_origin),
+                ("FREENET_NODE_SHELL_URL", node_shell),
+            ];
+            if let Some(strict) = strict_env {
+                env.push(("FREENET_STRICT_CONTRACT_ORIGINS", strict));
+            }
+            run_playwright_with(&url, SpecSet::ContractOrigin, &env)
         })
         .await??;
         Ok(())

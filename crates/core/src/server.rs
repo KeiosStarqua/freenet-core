@@ -9,6 +9,7 @@
 pub(crate) mod app_packaging;
 pub(crate) mod client_api;
 pub(crate) mod contract_origins;
+pub(crate) mod contract_security;
 pub(crate) mod custom_domains;
 pub(crate) mod errors;
 mod home_page;
@@ -817,6 +818,14 @@ async fn serve_client_api_in_impl(
     pre_bound: Option<std::net::TcpListener>,
 ) -> std::io::Result<(HttpClientApi, WebSocketProxy)> {
     let ws_socket = (config.address, config.port).into();
+    // Effective port the browser must use in contract-origin Host headers:
+    // a pre-bound listener may have been bound to port 0 and hold the real
+    // port, which config.port does not necessarily reflect.
+    let contract_origin_port = pre_bound
+        .as_ref()
+        .and_then(|listener| listener.local_addr().ok())
+        .map(|addr| addr.port())
+        .or_else(|| (config.port != 0).then_some(config.port));
 
     // Collects the AbortHandles of every detached task this function spawns
     // (token cleanup + the `axum::serve` server socket(s)) so they are torn
@@ -986,7 +995,7 @@ async fn serve_client_api_in_impl(
     let router = if config.hosted_mode {
         router
     } else {
-        contract_origins::wrap_router(router)
+        contract_origins::wrap_router_with_expected_port(router, contract_origin_port)
     };
     let router = apply_outer_layers(router, !config.address.is_loopback(), allowed_source_cidrs);
 

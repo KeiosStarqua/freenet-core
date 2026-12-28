@@ -3548,10 +3548,23 @@ enum ContractHtmlMode<'a> {
     /// shims (WebSocket bridge, navigation, title, geolocation).
     Sandboxed,
     /// Contract-origin top-level document: the app talks to the node directly
-    /// on its own origin, so no shims are injected. The shell-minted auth
-    /// token is exposed as `window.__FREENET_AUTH_TOKEN__` for apps that read
-    /// it; the WebSocket identity itself is bound from the Host header.
+    /// on its own origin, so no shims are injected. In non-strict mode the
+    /// shell-minted auth token is exposed as `window.__FREENET_AUTH_TOKEN__`
+    /// for apps that read it; the WebSocket identity itself is bound from the
+    /// Host header. Strict mode omits the injection (see
+    /// [`direct_origin_injected_script`]).
     DirectOrigin { token: &'a str },
+}
+
+/// Script injected into a contract-origin document. Strict mode leaves no
+/// script-accessible reusable auth token in the page; non-strict keeps the
+/// compatibility global existing apps still read.
+fn direct_origin_injected_script(token: &str, strict: bool) -> String {
+    if strict {
+        String::new()
+    } else {
+        format!("<script>window.__FREENET_AUTH_TOKEN__ = \"{token}\";</script>")
+    }
 }
 
 /// Reads a contract HTML page for the sandboxed iframe, rewrites paths, and
@@ -3740,7 +3753,7 @@ async fn contract_html_body(
             // directly on this host, so no shims. Root-relative `/./assets/...`
             // resolves to `/assets/...`, which this origin's router rewrites into
             // contract space. The token is base58 (alphanumeric only).
-            format!("<script>window.__FREENET_AUTH_TOKEN__ = \"{token}\";</script>")
+            direct_origin_injected_script(token, super::client_api::strict_contract_origins())
         }
     };
     if let Some(pos) = body.find("</head>") {
@@ -9677,6 +9690,23 @@ mod tests {
         );
 
         clear_cache(&instance_id).await;
+    }
+
+    #[test]
+    fn direct_origin_injected_script_omits_auth_token_in_strict_mode() {
+        let token = "base58tokenvalue";
+        let strict = direct_origin_injected_script(token, true);
+        assert!(
+            strict.is_empty(),
+            "strict mode must inject no script: {strict}"
+        );
+        assert!(!strict.contains("__FREENET_AUTH_TOKEN__"));
+
+        let legacy = direct_origin_injected_script(token, false);
+        assert_eq!(
+            legacy,
+            format!("<script>window.__FREENET_AUTH_TOKEN__ = \"{token}\";</script>")
+        );
     }
 
     #[tokio::test]
