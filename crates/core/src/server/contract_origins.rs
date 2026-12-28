@@ -623,6 +623,71 @@ fn wrap_router_with_limits(
         ))
 }
 
+/// Redirect a top-level navigation to a legacy
+/// `/{v1,v2}/contract/web/<key>/...` link on a loopback node origin
+/// (`127.0.0.1`, `localhost`, `freenet.localhost`, `[::1]`) to the contract's
+/// own `<base32>.localhost[:port]` origin.
+fn node_origin_web_redirect(
+    req: &Request,
+    raw_host: &str,
+    expected_port: Option<u16>,
+) -> Option<Response> {
+    if req.method() != Method::GET || !is_document_navigation(req.headers()) {
+        return None;
+    }
+    let (host_name, host_port) = split_loopback_host_port(raw_host)?;
+    if !matches!(
+        host_name.as_str(),
+        "localhost" | "freenet.localhost" | "127.0.0.1" | "[::1]"
+    ) {
+        return None;
+    }
+    let path = req.uri().path();
+    let rest = path
+        .strip_prefix("/v1/contract/web/")
+        .or_else(|| path.strip_prefix("/v2/contract/web/"))?;
+    let (seg, tail) = match rest.split_once('/') {
+        Some((seg, tail)) => (seg, Some(tail)),
+        None => (rest, None),
+    };
+    let target = ContractInstanceId::from_base58(seg).ok()?;
+    let canonical = crate::server::client_api::build_canonical_shell_url(
+        seg,
+        crate::server::ApiVersion::V1,
+        tail,
+        req.uri().query(),
+    )
+    .ok()?;
+    let prefix = format!("/v1/contract/web/{seg}/");
+    let rest = canonical.strip_prefix(&prefix)?;
+    let host = contract_origin_host(&target);
+    let port = expected_port.or(host_port);
+    let authority = match port {
+        Some(port) if port != 80 => format!("{host}:{port}"),
+        _ => host,
+    };
+    Some(redirect(
+        StatusCode::FOUND,
+        &format!("http://{authority}/{rest}"),
+    ))
+}
+
+fn split_loopback_host_port(raw: &str) -> Option<(String, Option<u16>)> {
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (name, after) = rest.split_once(']')?;
+        let port = match after.strip_prefix(':') {
+            Some(port) => Some(port.parse::<u16>().ok()?),
+            None if after.is_empty() => None,
+            None => return None,
+        };
+        return Some((format!("[{}]", name.to_ascii_lowercase()), port));
+    }
+    match raw.rsplit_once(':') {
+        Some((name, port)) => Some((name.to_ascii_lowercase(), Some(port.parse::<u16>().ok()?))),
+        None => Some((raw.to_ascii_lowercase(), None)),
+    }
+}
+
 async fn contract_origin_middleware(
     State(state): State<MiddlewareState>,
     mut req: Request,
@@ -647,6 +712,11 @@ async fn contract_origin_middleware(
         None => {
             if looks_like_contract_host(&raw_host) {
                 return (StatusCode::BAD_REQUEST, "invalid contract origin").into_response();
+            }
+            // A legacy node-origin web link on this machine redirects to the
+            // contract's own origin instead of serving the shell page.
+            if let Some(resp) = node_origin_web_redirect(&req, &raw_host, state.expected_port) {
+                return resp;
             }
             // Not a contract origin (node UI, custom domain, etc.).
             return next.run(req).await;
@@ -1106,6 +1176,75 @@ mod tests {
         assert_eq!(
             headers.get(header::LOCATION).unwrap(),
             &format!("http://{other_host}:{expected_port}/page2?x=1")
+        );
+    }
+
+    #[tokio::test]
+    async fn node_origin_web_navigation_redirects_to_contract_origin() {
+        let contract = id();
+        let target_host = contract_origin_host(&contract);
+        let app = wrap_router(
+            axum::Router::new().fallback(|uri: axum::http::Uri| async move { uri.to_string() }),
+        );
+
+        for host in ["127.0.0.1:7509", "freenet.localhost:7509"] {
+            let mut req = loopback_request(
+                Method::GET,
+                &format!("/v1/contract/web/{contract}/page2?x=1&__sandbox=1"),
+                host,
+            );
+            req.headers_mut()
+                .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+            let (status, headers, _) = status_headers_and_body(&app, req).await;
+            assert_eq!(status, StatusCode::FOUND, "host={host}");
+            assert_eq!(
+                headers.get(header::LOCATION).unwrap(),
+                &format!("http://{target_host}:7509/page2?x=1")
+            );
+        }
+
+        // Subresource loads keep serving the shell path.
+        let mut req = loopback_request(
+            Method::GET,
+            &format!("/v1/contract/web/{contract}/"),
+            "127.0.0.1:7509",
+        );
+        req.headers_mut()
+            .insert("sec-fetch-dest", HeaderValue::from_static("iframe"));
+        let (status, _) = status_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Non-loopback hosts are not redirected to a loopback-only origin.
+        let mut req = loopback_request(
+            Method::GET,
+            &format!("/v1/contract/web/{contract}/"),
+            "app.example.com:7509",
+        );
+        req.headers_mut()
+            .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+        let (status, _) = status_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn node_origin_redirect_uses_configured_port() {
+        let contract = id();
+        let app = wrap_router_with_expected_port(
+            axum::Router::new().fallback(|uri: axum::http::Uri| async move { uri.to_string() }),
+            Some(8080),
+        );
+        let mut req = loopback_request(
+            Method::GET,
+            &format!("/v2/contract/web/{contract}/"),
+            "127.0.0.1:8080",
+        );
+        req.headers_mut()
+            .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+        let (status, headers, _) = status_headers_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(
+            headers.get(header::LOCATION).unwrap(),
+            &format!("http://{}:8080/", contract_origin_host(&contract))
         );
     }
 

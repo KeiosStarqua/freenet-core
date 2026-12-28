@@ -22,7 +22,10 @@ case-insensitive while the base58 contract key is not.
   rewrites clean paths (`/`, `/page2.html`, `/assets/app.js`, ...) into the
   contract's web space (`/v1/contract/web/<base58-key>/...`). A path that
   still carries `/v{1,2}/contract/web/<own-key>/...` is redirected to the
-  clean path (or rewritten for subresources).
+  clean path (or rewritten for subresources). A top-level navigation to a
+  legacy node-origin link (`127.0.0.1`, `localhost`, `freenet.localhost`,
+  `[::1]`) at `/v{1,2}/contract/web/<key>/...` is redirected to that
+  contract's own origin.
 - The HTML document is served directly by
   `path_handlers::serve_contract_origin_document`: no shell, no iframe, no
   WebSocket/navigation/geolocation shims. The page gets
