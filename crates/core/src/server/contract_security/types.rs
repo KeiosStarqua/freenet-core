@@ -803,7 +803,17 @@ impl Denial {
             | DenialReason::AudienceMismatch => "authentication required",
             DenialReason::RateLimited => "rate limited",
             DenialReason::MalformedRequest => "malformed request",
-            _ => "permission denied",
+            DenialReason::Closed
+            | DenialReason::Expired
+            | DenialReason::IdleTimeout
+            | DenialReason::Revoked
+            | DenialReason::EpochMismatch
+            | DenialReason::RevisionMismatch
+            | DenialReason::OriginMismatch
+            | DenialReason::PermissionDenied
+            | DenialReason::UnsupportedOperation
+            | DenialReason::StorageUnavailable
+            | DenialReason::Capacity => "permission denied",
         }
     }
 }

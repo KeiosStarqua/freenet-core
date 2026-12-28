@@ -326,13 +326,11 @@ fn resolve_target(
 /// truncate to `max_chars` input characters, appending `...` on truncation.
 pub fn sanitize_display(input: &str, max_chars: usize) -> String {
     let mut out = String::new();
-    let mut count = 0usize;
-    for ch in input.chars() {
+    for (count, ch) in input.chars().enumerate() {
         if count >= max_chars {
             out.push_str("...");
             break;
         }
-        count += 1;
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),

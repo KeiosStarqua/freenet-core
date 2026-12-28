@@ -208,10 +208,8 @@ fn manifest_rejects_limits_duplicates_unknowns_and_wildcards() {
         ManifestError::TooLarge
     );
 
-    let entries = std::iter::repeat(r#"{"op":"contract.read","target":"self"}"#)
-        .take(MAX_MANIFEST_ENTRIES + 1)
-        .collect::<Vec<_>>()
-        .join(",");
+    let entries =
+        vec![r#"{"op":"contract.read","target":"self"}"#; MAX_MANIFEST_ENTRIES + 1].join(",");
     let too_many = format!("{{\"version\":1,\"requests\":[{entries}]}}");
     assert_eq!(
         Manifest::parse(too_many.as_bytes(), &app).unwrap_err(),
@@ -423,7 +421,11 @@ fn classifies_every_client_request_variant() {
         Operation::Invoke(delegate, _method) => {
             assert_eq!(*delegate, DelegateId::new([9u8; 32]));
         }
-        other => panic!("expected invoke, got {other:?}"),
+        Operation::Read(_)
+        | Operation::Subscribe(_)
+        | Operation::Update(_)
+        | Operation::Storage(_, _)
+        | Operation::ExternalGet(_) => panic!("expected invoke, got {:?}", ops[0]),
     }
 
     assert!(

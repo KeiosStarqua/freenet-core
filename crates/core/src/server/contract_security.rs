@@ -144,7 +144,9 @@ impl SecurityCore {
                     TicketError::Mismatch | TicketError::InvalidAudience => {
                         Reason::AudienceMismatch
                     }
-                    _ => Reason::TicketInvalid,
+                    TicketError::InvalidFormat | TicketError::NotFound | TicketError::Full => {
+                        Reason::TicketInvalid
+                    }
                 };
                 Denial::new(reason, format!("ticket rejected: {err}"))
             })?;

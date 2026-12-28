@@ -101,7 +101,11 @@ impl GrantRecord {
             Scope::StorageRead | Scope::StorageWrite | Scope::BrowserMicrophone => {
                 TargetId::from_contract(&self.contract)
             }
-            _ => TargetId::parse_base58(&self.canonical_resource).ok()?,
+            Scope::ContractRead
+            | Scope::ContractSubscribe
+            | Scope::ContractUpdate
+            | Scope::DelegateInvoke
+            | Scope::ExternalGet => TargetId::parse_base58(&self.canonical_resource).ok()?,
         };
         Some(ScopeGrant::new(self.operation, target))
     }
@@ -573,7 +577,9 @@ impl From<GrantCheck> for DenialReason {
         match check {
             GrantCheck::StorageUnavailable => DenialReason::StorageUnavailable,
             GrantCheck::Expired => DenialReason::Expired,
-            _ => DenialReason::PermissionDenied,
+            GrantCheck::Allow { .. } | GrantCheck::Deny | GrantCheck::Missing => {
+                DenialReason::PermissionDenied
+            }
         }
     }
 }

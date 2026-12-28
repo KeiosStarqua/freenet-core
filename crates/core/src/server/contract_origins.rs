@@ -521,9 +521,7 @@ impl OriginLimiter {
                 self.config.per_contract_burst,
             )
         };
-        if let Err(retry_after) = per_contract {
-            return Err(retry_after);
-        }
+        per_contract?;
         let mut global = self.lock_global();
         global.refill_and_take(
             now,
@@ -584,6 +582,7 @@ struct MiddlewareState {
 /// This back-compatible entry point pins no port, so any valid contract port
 /// in `Host` is accepted and redirects preserve that validated port. Production
 /// wiring should use [`wrap_router_with_expected_port`].
+#[allow(dead_code)] // kept for unit tests and back-compat composition; production uses the port-pinned entry point
 pub(crate) fn wrap_router(inner: axum::Router) -> axum::Router {
     wrap_router_with_expected_port(inner, None)
 }
