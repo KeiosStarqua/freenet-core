@@ -983,6 +983,14 @@ struct AppBudgetGuard {
     app: ContractInstanceId,
 }
 
+impl std::fmt::Debug for AppBudgetGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppBudgetGuard")
+            .field("app", &self.app)
+            .finish()
+    }
+}
+
 impl Drop for AppBudgetGuard {
     fn drop(&mut self) {
         if let Some(mut entry) = self.apps.get_mut(&self.app) {
@@ -1684,7 +1692,10 @@ mod tests {
             ("days", Value::String("2".to_string())),
             ("days", Value::Number(0.into())),
             ("days", Value::Number(8.into())),
-            ("days", Value::Number(2.5.into())),
+            (
+                "days",
+                Value::Number(serde_json::Number::from_f64(2.5).unwrap()),
+            ),
             ("city", Value::Number(2.into())),
             ("city", Value::String("".to_string())),
             ("city", Value::String("a".repeat(65))),

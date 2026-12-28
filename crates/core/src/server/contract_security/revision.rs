@@ -37,7 +37,7 @@ struct RevisionRecord {
 }
 
 /// Thread-safe per-contract revision cache.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct RevisionRegistry {
     entries: Arc<DashMap<ContractInstanceId, RevisionRecord>>,
 }
@@ -196,7 +196,7 @@ fn collect_files(
         let name = name.to_string_lossy().into_owned();
         entries.insert(name, entry.path());
     }
-    for (name, path) in entries {
+    for (_name, path) in entries {
         let file_type = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta.file_type(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,

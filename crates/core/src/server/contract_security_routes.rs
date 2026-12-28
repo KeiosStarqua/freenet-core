@@ -884,7 +884,7 @@ mod tests {
             .layer(Extension(HostedMode(hosted)))
     }
 
-    fn router(security: Arc<SecurityCore>, registry: Arc<RevisionRegistry>) -> Router {
+    fn build_router(security: Arc<SecurityCore>, registry: Arc<RevisionRegistry>) -> Router {
         router_with(security, registry, loopback(), false)
     }
 
@@ -932,7 +932,7 @@ mod tests {
     #[tokio::test]
     async fn ticket_gate_rejects_browser_origin_and_non_json() {
         let (security, registry) = populated();
-        let router = router(security, registry);
+        let router = build_router(security, registry);
 
         let with_origin = Request::post("/v1/contract-security/tickets")
             .header("host", HOST)
@@ -997,7 +997,7 @@ mod tests {
     #[tokio::test]
     async fn ticket_requires_valid_manifest_and_returns_expected_shape() {
         let (security, registry) = populated();
-        let router = router(security.clone(), registry.clone());
+        let router = build_router(security.clone(), registry.clone());
 
         let (status, headers, body) = send(&router, ticket_req()).await;
         assert_eq!(status, StatusCode::OK);
@@ -1033,7 +1033,7 @@ mod tests {
             digest(),
             ParsedManifest::from_optional_bytes(None, &app_id()),
         );
-        let absent_router = router(security.clone(), absent_registry);
+        let absent_router = build_router(security.clone(), absent_registry);
         assert_eq!(
             send(&absent_router, ticket_req()).await.0,
             StatusCode::FORBIDDEN
@@ -1045,14 +1045,14 @@ mod tests {
             digest(),
             ParsedManifest::from_optional_bytes(Some(b"{"), &app_id()),
         );
-        let malformed_router = router(security.clone(), malformed_registry);
+        let malformed_router = build_router(security.clone(), malformed_registry);
         assert_eq!(
             send(&malformed_router, ticket_req()).await.0,
             StatusCode::FORBIDDEN
         );
 
         // No verified revision recorded at all.
-        let empty_router = router(security, Arc::new(RevisionRegistry::new()));
+        let empty_router = build_router(security, Arc::new(RevisionRegistry::new()));
         assert_eq!(
             send(&empty_router, ticket_req()).await.0,
             StatusCode::NOT_FOUND
@@ -1062,7 +1062,7 @@ mod tests {
     #[tokio::test]
     async fn native_revoke_bumps_epoch_and_invalidates_sessions_and_tickets() {
         let (security, registry) = populated();
-        let router = router(security.clone(), registry);
+        let router = build_router(security.clone(), registry);
 
         let (_, _, body) = send(&router, ticket_req()).await;
         let ticket = serde_json::from_str::<serde_json::Value>(&body).unwrap()["ticket"]
@@ -1116,7 +1116,7 @@ mod tests {
                 None,
             ))
             .unwrap();
-        let router = router(security.clone(), registry);
+        let router = build_router(security.clone(), registry);
 
         let req = Request::get("/permission/contract-origins")
             .header("host", HOST)
@@ -1179,7 +1179,7 @@ mod tests {
     #[tokio::test]
     async fn revoke_form_requires_exact_origin_valid_nonce_and_is_single_use() {
         let (security, registry) = populated();
-        let router = router(security.clone(), registry);
+        let router = build_router(security.clone(), registry);
         let now = Instant::now();
         security
             .grants
@@ -1258,7 +1258,7 @@ mod tests {
     #[tokio::test]
     async fn clear_data_returns_manual_instructions_without_clear_site_data_header() {
         let (security, registry) = populated();
-        let router = router(security, registry);
+        let router = build_router(security, registry);
         let page = Request::get("/permission/contract-origins")
             .header("host", HOST)
             .body(Body::empty())
@@ -1295,7 +1295,7 @@ mod tests {
     #[tokio::test]
     async fn native_gate_rejects_origin_on_revoke_too() {
         let (security, registry) = populated();
-        let router = router(security, registry);
+        let router = build_router(security, registry);
         let req = Request::post("/v1/contract-security/revoke")
             .header("host", HOST)
             .header("origin", SELF_ORIGIN)

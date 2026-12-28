@@ -1738,21 +1738,25 @@ async fn websocket_commands(
     // Where the token came from, including a browser extension's grant
     // subprotocol (#6861).
     token_source: Option<Extension<UpgradeTokenSource>>,
-    // Strict contract-origin security state (RFC §4-5). OPTIONAL so legacy and
-    // test routers keep working; strict contract-origin upgrades refuse when
-    // the core is absent.
-    security: Option<Extension<Arc<crate::server::contract_security::SecurityCore>>>,
-    revisions: Option<Extension<Arc<crate::server::contract_security::revision::RevisionRegistry>>>,
-    // Hosted active-user cap (#5773). OPTIONAL: installed only on a hosted
-    // node with the cap on, so absence admits every connection.
-    hosted_admission: Option<
-        Extension<crate::server::client_api::hosted_admission::HostedAdmission>,
-    >,
-    // The client's address for the admission's per-source limit, resolved in
-    // `connection_info`. OPTIONAL like the admission itself.
-    client_source: Option<Extension<crate::server::client_api::hosted_admission::ClientSource>>,
+    // Strict contract-origin security state (RFC §4-5) and hosted-admission
+    // extras are grouped into tuples to stay within axum's 16-extractor
+    // handler arity.
+    strict_ext: (
+        Option<Extension<Arc<crate::server::contract_security::SecurityCore>>>,
+        Option<Extension<Arc<crate::server::contract_security::revision::RevisionRegistry>>>,
+    ),
+    hosted_ext: (
+        // Hosted active-user cap (#5773). OPTIONAL: installed only on a hosted
+        // node with the cap on, so absence admits every connection.
+        Option<Extension<crate::server::client_api::hosted_admission::HostedAdmission>>,
+        // The client's address for the admission's per-source limit, resolved
+        // in `connection_info`. OPTIONAL like the admission itself.
+        Option<Extension<crate::server::client_api::hosted_admission::ClientSource>>,
+    ),
     headers: axum::http::HeaderMap,
 ) -> Response {
+    let (security, revisions) = strict_ext;
+    let (hosted_admission, client_source) = hosted_ext;
     let app_grants = app_grants.map(|Extension(g)| g);
     let contract_origin = token_source
         .as_ref()
@@ -2329,6 +2333,11 @@ async fn websocket_interface(
                         }
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                         Some(Ok(Message::Close(_))) => return Err((None, "connection closed")),
+                        #[allow(
+                            unreachable_patterns,
+                            clippy::wildcard_enum_match_arm,
+                            reason = "keep rejecting future WebSocket frame kinds fail-closed"
+                        )]
                         Some(Ok(_)) => return Err((Some(1008u16), "authentication required")),
                     }
                 }
@@ -11588,7 +11597,7 @@ mod tests {
     async fn start_strict_ws_harness_for(
         security: Arc<SecurityCore>,
         expected: Principal,
-    ) -> WsHarness {
+    ) -> WsHarness<tokio::io::DuplexStream> {
         let profile = expected.profile().clone();
         let app = *expected.app();
         let pending_id = security

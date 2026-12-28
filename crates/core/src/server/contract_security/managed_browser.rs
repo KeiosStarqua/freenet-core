@@ -806,7 +806,7 @@ pub fn prepare_profile(
     if app_id.is_empty()
         || !app_id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == '_' || b == '-')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
         return Err(ProfileError::InvalidIdentifier);
     }
@@ -952,7 +952,7 @@ impl fmt::Debug for LaunchPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LaunchError {
-    #[error("managed browser sandbox unavailable: {0}")]
+    #[error("managed browser sandbox unavailable: {0:?}")]
     SandboxUnavailable(SandboxStatus),
     #[error("invalid managed launch request: {0}")]
     InvalidRequest(String),
