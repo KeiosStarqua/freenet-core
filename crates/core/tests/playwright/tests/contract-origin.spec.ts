@@ -1,7 +1,11 @@
 import { test, expect, type Page } from "@playwright/test";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
 
 // A web contract served top-level on its own origin
 // (`http://<base32(contract-id)>.localhost:<port>/`) with no shell page or
@@ -9,7 +13,7 @@ import { randomBytes } from "node:crypto";
 // `contract_origin_via_playwright` in crates/core/tests/playwright_shell.rs.
 //
 // RFC IDs (freenet-contract-origin-security.md §8) are in the test names:
-// R04, B01, B02, B03, B04, W01. Strict-mode assertions are gated on
+// R04, B01, B02, B03, B04, W01-W04, U01, U02. Strict-mode assertions are gated on
 // FREENET_STRICT_CONTRACT_ORIGINS=1 because the strict response policy is
 // behind a rollout flag; baseline assertions (exact origin, no iframe shell,
 // no wildcard CORS, nosniff/XFO, Origin gate) always apply.
@@ -291,6 +295,48 @@ async function rawContractRequest(
   });
 }
 
+async function rawContractPostForm(
+  contractUrl: string,
+  pathName: string,
+  origin: string,
+  fields: Record<string, string>,
+): Promise<{
+  status: number | undefined;
+  headers: http.IncomingHttpHeaders;
+  body: string;
+}> {
+  const u = new URL(contractUrl);
+  const body = new URLSearchParams(fields).toString();
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: Number(u.port),
+        path: pathName,
+        method: "POST",
+        headers: {
+          Host: u.host,
+          Origin: origin,
+          "Content-Type": "application/x-www-form-urlencoded",
+          "Content-Length": String(Buffer.byteLength(body)),
+        },
+        agent: false,
+      },
+      (res) => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => (text += chunk));
+        res.on("end", () =>
+          resolve({ status: res.statusCode, headers: res.headers, body: text }),
+        );
+      },
+    );
+    req.on("error", reject);
+    req.setTimeout(10_000, () => req.destroy(new Error("form POST timed out")));
+    req.end(body);
+  });
+}
+
 interface NodeJsonResponse {
   status: number;
   body: string;
@@ -539,6 +585,231 @@ async function preAuthFrameProbe(
         };
       }),
     { path, kind },
+  );
+}
+
+interface StrictSocketEntry {
+  ws: WebSocket;
+  messages: string[];
+  closed: boolean;
+  closeCode: number | null;
+  ready: Record<string, unknown> | null;
+}
+
+interface StrictSocketWindow {
+  __freenetStrictSockets?: Record<string, StrictSocketEntry>;
+}
+
+interface PersistentSocketOpenResult {
+  key: string;
+  outcome: "ready" | "closed" | "timeout";
+  closeCode: number | null;
+  ready: Record<string, unknown> | null;
+  messages: string[];
+}
+
+let strictSocketSeq = 0;
+
+// Opens a strict contract-origin WebSocket, authenticates it with `ticket`,
+// and leaves it open (unlike `openAuthSockets`, which closes winners) so a
+// later revocation/revision change can be observed on the live socket.
+async function openPersistentAuthSocket(
+  page: Page,
+  pathName: string,
+  ticket: string,
+): Promise<PersistentSocketOpenResult> {
+  const key = `strict-${Date.now()}-${strictSocketSeq++}`;
+  return page.evaluate(
+    ({ pathName, ticket, key }) =>
+      new Promise<PersistentSocketOpenResult>((resolve) => {
+        const w = window as unknown as StrictSocketWindow;
+        const store = (w.__freenetStrictSockets ??= {});
+        const entry: StrictSocketEntry = {
+          ws: null as unknown as WebSocket,
+          messages: [],
+          closed: false,
+          closeCode: null,
+          ready: null,
+        };
+        store[key] = entry;
+        const ws = new WebSocket(`ws://${location.host}${pathName}`);
+        entry.ws = ws;
+        ws.binaryType = "arraybuffer";
+        let settled = false;
+        const settle = (
+          outcome: PersistentSocketOpenResult["outcome"],
+          closeCode: number | null,
+        ) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve({
+            key,
+            outcome,
+            closeCode,
+            ready: entry.ready,
+            messages: entry.messages.slice(),
+          });
+        };
+        const timer = setTimeout(() => settle("timeout", entry.closeCode), 8_000);
+        ws.onopen = () => {
+          ws.send(JSON.stringify({ type: "auth", version: 1, ticket }));
+        };
+        ws.onmessage = (ev) => {
+          const text =
+            typeof ev.data === "string"
+              ? ev.data
+              : ev.data instanceof ArrayBuffer
+                ? new TextDecoder().decode(new Uint8Array(ev.data))
+                : "";
+          entry.messages.push(text);
+          try {
+            const msg = JSON.parse(text) as Record<string, unknown>;
+            if (msg && msg.type === "ready") {
+              entry.ready = msg;
+              settle("ready", null);
+            }
+          } catch {
+            // non-JSON frame; ignored
+          }
+        };
+        ws.onerror = () => {
+          // onclose carries the close code; wait for it (or the timeout).
+        };
+        ws.onclose = (ev) => {
+          entry.closed = true;
+          entry.closeCode = ev.code;
+          settle("closed", ev.code);
+        };
+      }),
+    { pathName, ticket, key },
+  );
+}
+
+interface SocketExchangeResult {
+  event: "message" | "closed" | "timeout";
+  messages: string[];
+  closeCode: number | null;
+}
+
+// Sends one text frame on a persistent socket and waits for the next message
+// or close. Used to prove a live session still answers before a revocation.
+async function socketSendAwaitMessage(
+  page: Page,
+  key: string,
+  frame: string,
+  timeoutMs = 5_000,
+): Promise<SocketExchangeResult> {
+  return page.evaluate(
+    ({ key, frame, timeoutMs }) =>
+      new Promise<SocketExchangeResult>((resolve) => {
+        const w = window as unknown as StrictSocketWindow;
+        const entry = w.__freenetStrictSockets?.[key];
+        if (!entry) {
+          resolve({ event: "closed", messages: [], closeCode: null });
+          return;
+        }
+        const start = entry.messages.length;
+        if (entry.closed || entry.ws.readyState >= WebSocket.CLOSING) {
+          resolve({
+            event: "closed",
+            messages: entry.messages.slice(start),
+            closeCode: entry.closeCode,
+          });
+          return;
+        }
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        let done = false;
+        const cleanup = () => {
+          if (timer !== null) clearTimeout(timer);
+          entry.ws.removeEventListener("message", onMessage);
+          entry.ws.removeEventListener("close", onClose);
+        };
+        const finish = (event: SocketExchangeResult["event"]) => {
+          if (done) return;
+          done = true;
+          cleanup();
+          resolve({
+            event,
+            messages: entry.messages.slice(start),
+            closeCode: entry.closeCode,
+          });
+        };
+        const onMessage = () => finish("message");
+        const onClose = (ev: CloseEvent) => {
+          entry.closed = true;
+          entry.closeCode = ev.code;
+          finish("closed");
+        };
+        entry.ws.addEventListener("message", onMessage);
+        entry.ws.addEventListener("close", onClose);
+        timer = setTimeout(() => finish("timeout"), timeoutMs);
+        try {
+          entry.ws.send(frame);
+        } catch {
+          finish("closed");
+        }
+      }),
+    { key, frame, timeoutMs },
+  );
+}
+
+// Sends one text frame and waits for the socket to close, collecting every
+// message that arrived in the meantime (a revoked session must send none).
+async function socketSendAwaitClose(
+  page: Page,
+  key: string,
+  frame: string,
+  timeoutMs = 8_000,
+): Promise<SocketExchangeResult> {
+  return page.evaluate(
+    ({ key, frame, timeoutMs }) =>
+      new Promise<SocketExchangeResult>((resolve) => {
+        const w = window as unknown as StrictSocketWindow;
+        const entry = w.__freenetStrictSockets?.[key];
+        if (!entry) {
+          resolve({ event: "closed", messages: [], closeCode: null });
+          return;
+        }
+        const start = entry.messages.length;
+        if (entry.closed || entry.ws.readyState >= WebSocket.CLOSING) {
+          resolve({
+            event: "closed",
+            messages: entry.messages.slice(start),
+            closeCode: entry.closeCode,
+          });
+          return;
+        }
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        let done = false;
+        const cleanup = () => {
+          if (timer !== null) clearTimeout(timer);
+          entry.ws.removeEventListener("close", onClose);
+        };
+        const finish = (event: SocketExchangeResult["event"]) => {
+          if (done) return;
+          done = true;
+          cleanup();
+          resolve({
+            event,
+            messages: entry.messages.slice(start),
+            closeCode: entry.closeCode,
+          });
+        };
+        const onClose = (ev: CloseEvent) => {
+          entry.closed = true;
+          entry.closeCode = ev.code;
+          finish("closed");
+        };
+        entry.ws.addEventListener("close", onClose);
+        timer = setTimeout(() => finish("timeout"), timeoutMs);
+        try {
+          entry.ws.send(frame);
+        } catch {
+          finish("closed");
+        }
+      }),
+    { key, frame, timeoutMs },
   );
 }
 
@@ -1142,7 +1413,10 @@ const commandPaths = [
   "/v2/contract/command?encodingProtocol=native",
 ];
 
-async function issueStrictTicket(): Promise<string> {
+async function issueStrictTicketWithRevision(): Promise<{
+  ticket: string;
+  revision: string;
+}> {
   const res = await nodeJsonPost("/v1/contract-security/tickets", {
     app: contractKeyA,
   });
@@ -1161,7 +1435,145 @@ async function issueStrictTicket(): Promise<string> {
     "",
   );
   expect(ticket).toMatch(/^[A-Za-z0-9_-]{43}$/);
-  return ticket;
+  let revision = "";
+  try {
+    const parsed = JSON.parse(res.body) as Record<string, unknown>;
+    if (typeof parsed.revision === "string") revision = parsed.revision;
+  } catch {
+    // revision assertion below reports the malformed body
+  }
+  return { ticket, revision };
+}
+
+async function issueStrictTicket(): Promise<string> {
+  return (await issueStrictTicketWithRevision()).ticket;
+}
+
+interface RevisionTestEnv {
+  fdevBin: string;
+  fdevConfigHome: string;
+  wsUrl: string;
+  keyName: string;
+  webappDir: string;
+}
+
+function revisionTestEnv(): RevisionTestEnv | null {
+  const fdevBin = process.env.FREENET_FDEV_BIN;
+  const fdevConfigHome = process.env.FREENET_FDEV_CONFIG_HOME;
+  const wsUrl = process.env.FREENET_NODE_WS_URL;
+  const keyName = process.env.FREENET_FIXTURE_KEY_NAME;
+  const webappDir = process.env.FREENET_FIXTURE_WEBAPP_DIR;
+  if (!fdevBin || !fdevConfigHome || !wsUrl || !keyName || !webappDir) {
+    return null;
+  }
+  return { fdevBin, fdevConfigHome, wsUrl, keyName, webappDir };
+}
+
+function publishWebsiteDir(
+  env: RevisionTestEnv,
+  dir: string,
+): { status: number | null; stdout: string; stderr: string } {
+  const result = spawnSync(
+    env.fdevBin,
+    ["--node-url", env.wsUrl, "website", "publish", dir, "--key", env.keyName],
+    {
+      env: {
+        ...process.env,
+        XDG_CONFIG_HOME: env.fdevConfigHome,
+        HOME: env.fdevConfigHome,
+        APPDATA: env.fdevConfigHome,
+        FDEV_RESPONSE_TIMEOUT: "30",
+      },
+      encoding: "utf8",
+      timeout: 60_000,
+    },
+  );
+  return {
+    status: result.status,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
+  };
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+// Publishes `dir` with the fixture key, then triggers the contract-origin
+// document fetch (which refreshes the node's bundle cache and records the new
+// digest in the revision registry) until the ticket endpoint reports a revision
+// satisfying `done`. Publishes no faster than once per second because the
+// website contract's state version is seconds-since-epoch and must increase.
+async function publishBundleAndAwaitRevision(
+  env: RevisionTestEnv,
+  dir: string,
+  done: (revision: string) => boolean,
+  timeoutMs = 45_000,
+): Promise<{ revision: string }> {
+  const deadline = Date.now() + timeoutMs;
+  let lastRevision = "";
+  let lastPublish = { status: null as number | null, stdout: "", stderr: "" };
+  while (Date.now() < deadline) {
+    await sleep(1_100);
+    lastPublish = publishWebsiteDir(env, dir);
+    const innerDeadline = Date.now() + 10_000;
+    while (Date.now() < innerDeadline && Date.now() < deadline) {
+      await rawContractRequest(contractOriginUrl!, "/", {}, false).catch(() => null);
+      // Poll without test.skip: the registry briefly has no digest while the
+      // refreshed bundle is being unpacked, and the ticket endpoint answers
+      // 404 for that interval even though the route exists.
+      const res = await nodeJsonPost("/v1/contract-security/tickets", {
+        app: contractKeyA,
+      });
+      if (res.status === 200 || res.status === 201) {
+        try {
+          const parsed = JSON.parse(res.body) as Record<string, unknown>;
+          if (typeof parsed.revision === "string") {
+            lastRevision = parsed.revision;
+            if (lastRevision && done(lastRevision)) {
+              return { revision: lastRevision };
+            }
+          }
+        } catch {
+          // transient/non-JSON body; poll again
+        }
+      }
+      await sleep(750);
+    }
+  }
+  throw new Error(
+    `bundle revision never reached the expected state (last=${lastRevision}, ` +
+      `fdev exit=${lastPublish.status}, stderr=${lastPublish.stderr})`,
+  );
+}
+
+// Submit a specific app's form on the node-owned Permission Center by clicking
+// its real submit button: the page CSP is connect-src 'none', so a scripted
+// fetch() would be blocked, while form-action permits the same-origin POST.
+async function submitAppForm(
+  page: Page,
+  actionPath: string,
+  appKey: string,
+): Promise<{ status: number; body: string; url: string }> {
+  const form = page.locator(
+    `form[action="${actionPath}"]:has(input[name="app"][value="${appKey}"])`,
+  );
+  await expect(form, `form ${actionPath} for ${appKey}`).toHaveCount(1);
+  const [response] = await Promise.all([
+    page.waitForResponse(
+      (r) =>
+        r.request().method() === "POST" &&
+        new URL(r.url()).pathname === actionPath,
+      { timeout: 15_000 },
+    ),
+    form
+      .locator('button[type="submit"], button, input[type="submit"]')
+      .first()
+      .click(),
+  ]);
+  return {
+    status: response.status(),
+    body: await response.text(),
+    url: response.url(),
+  };
 }
 
 test("@contract-origin W02 strict: loopback ticket endpoint issues a single-use ticket and Ready scopes reflect the fixture manifest", async ({
@@ -1295,59 +1707,20 @@ test("@contract-origin W03 strict: Permission Center lists the contract app and 
     `Permission Center should show the contract key or origin label (${contractKeyA})`,
   ).toBe(true);
 
-  const formInfo = await page.evaluate(() => {
-    const forms = Array.from(document.querySelectorAll("form"));
-    for (const form of forms) {
-      const action = form.getAttribute("action") ?? "";
-      if (!/revoke/i.test(action) && !/revoke/i.test(form.textContent ?? "")) {
-        continue;
-      }
-      const fields: Record<string, string> = {};
-      for (const el of Array.from(
-        form.querySelectorAll("input[name], button[name]"),
-      )) {
-        const input = el as HTMLInputElement;
-        if (input.name) fields[input.name] = input.value ?? "";
-      }
-      return {
-        action: form.action || action,
-        method: (form.method || "post").toUpperCase(),
-        fields,
-      };
-    }
-    return null;
-  });
-
-  if (formInfo) {
+  const appAction = "/permission/contract-origins/revoke";
+  const appForm = page.locator(
+    `form[action="${appAction}"]:has(input[name="app"][value="${contractKeyA}"])`,
+  );
+  if ((await appForm.count()) > 0) {
     expect(
-      formInfo.method,
+      (await appForm.first().getAttribute("method") ?? "get").toUpperCase(),
       "revoke form must not perform a state change on GET",
     ).toBe("POST");
-    const result = await page.evaluate(
-      async ({
-        action,
-        fields,
-      }: {
-        action: string;
-        fields: Record<string, string>;
-      }) => {
-        const res = await fetch(action, {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams(fields),
-          credentials: "same-origin",
-        });
-        return { status: res.status, ok: res.ok };
-      },
-      { action: formInfo.action, fields: formInfo.fields },
-    );
+    const result = await submitAppForm(page, appAction, contractKeyA!);
     expect(
       result.status,
-      `revoke same-origin POST with nonce/fields ${JSON.stringify(
-        Object.keys(formInfo.fields),
-      )}`,
+      "revoke form POST with nonce should succeed",
     ).toBeLessThan(400);
-    expect(result.ok).toBe(true);
   } else {
     const revokeControl = page
       .locator("button, input[type=submit], a")
@@ -1355,9 +1728,9 @@ test("@contract-origin W03 strict: Permission Center lists the contract app and 
       .first();
     if ((await revokeControl.count()) === 0) {
       expect(
-        formInfo,
-        "Permission Center should expose a revoke form or control",
-      ).not.toBeNull();
+        await appForm.count(),
+        "Permission Center should expose an app-specific revoke form or control",
+      ).toBeGreaterThan(0);
       return;
     }
     const nodeOrigin = new URL(nodeOriginUrl!).origin;
@@ -1373,5 +1746,448 @@ test("@contract-origin W03 strict: Permission Center lists the contract app and 
     ]);
     expect(response, "revoke control should POST to the node origin").not.toBeNull();
     expect(response!.status()).toBeLessThan(400);
+  }
+});
+
+test("@contract-origin W03/W04 strict: revoking via the Permission Center nonce form closes an active WebSocket with 1008 and suppresses the next command", async ({
+  page,
+  context,
+}) => {
+  test.skip(
+    !strict,
+    "requires FREENET_STRICT_CONTRACT_ORIGINS=1 (strict Permission Center/WebSocket rollout flag)",
+  );
+  test.skip(
+    !nodeOriginUrl || !contractKeyA,
+    "requires FREENET_NODE_ORIGIN_URL and FREENET_CONTRACT_ORIGIN_KEY_A from the Rust harness",
+  );
+  const { ticket } = await issueStrictTicketWithRevision();
+  await page.goto(contractOriginUrl!);
+  const socket = await openPersistentAuthSocket(page, commandPaths[0], ticket);
+  expect(
+    socket.outcome,
+    `auth outcome close=${socket.closeCode} msgs=${socket.messages.join(",")}`,
+  ).toBe("ready");
+
+  // Control: the session answers a frame before revocation, so a silent close
+  // afterwards is the revocation gate and not an already-dead socket.
+  const before = await socketSendAwaitMessage(page, socket.key, "{}");
+  expect(before.event, `pre-revoke exchange=${JSON.stringify(before)}`).toBe(
+    "message",
+  );
+  expect(before.messages.join("")).toContain("external.error");
+
+  const nodePage = await context.newPage();
+  try {
+    const resp = await nodePage.goto(
+      new URL("/permission/contract-origins", nodeOriginUrl!).href,
+    );
+    const status = resp?.status() ?? 0;
+    if (status === 404) {
+      test.skip(
+        true,
+        "GET /permission/contract-origins not implemented on this node (404)",
+      );
+      return;
+    }
+    if (status === 503) {
+      test.skip(true, "Permission Center unavailable on this node (503)");
+      return;
+    }
+    expect(status, "Permission Center page status").toBe(200);
+    const revoked = await submitAppForm(
+      nodePage,
+      "/permission/contract-origins/revoke",
+      contractKeyA!,
+    );
+    expect(revoked.status, `revoke response: ${revoked.body}`).toBeLessThan(400);
+    expect(revoked.body).toContain("Revocation applied");
+
+    const after = await socketSendAwaitClose(page, socket.key, "{}");
+    expect(
+      after.event,
+      `post-revoke exchange=${JSON.stringify(after)}`,
+    ).toBe("closed");
+    expect(after.closeCode, "revoked session must close with 1008").toBe(1008);
+    expect(
+      after.messages,
+      "a revoked session must not answer the command or emit events",
+    ).toEqual([]);
+  } finally {
+    await nodePage.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// U01 revision invalidation/rollback and U02 reset cleanup
+// ---------------------------------------------------------------------------
+
+test("@contract-origin U01 strict: republishing a revision invalidates open sessions and rollback never revives old grants", async ({
+  browser,
+}) => {
+  test.skip(
+    !strict,
+    "requires FREENET_STRICT_CONTRACT_ORIGINS=1 (strict revision/WS rollout flag)",
+  );
+  const env = revisionTestEnv();
+  test.skip(
+    !contractOriginUrl ||
+      !contractOriginUrlB ||
+      !nodeOriginUrl ||
+      !contractKeyA ||
+      !env,
+    "requires FREENET_CONTRACT_ORIGIN_URL, FREENET_CONTRACT_ORIGIN_URL_B, " +
+      "FREENET_NODE_ORIGIN_URL, FREENET_CONTRACT_ORIGIN_KEY_A and the Rust " +
+      "harness prerequisites FREENET_NODE_WS_URL, FREENET_FDEV_BIN, " +
+      "FREENET_FDEV_CONFIG_HOME, FREENET_FIXTURE_KEY_NAME and " +
+      "FREENET_FIXTURE_WEBAPP_DIR (so the spec can republish the fixture with fdev)",
+  );
+  test.setTimeout(180_000);
+  const e = env!;
+
+  const first = await issueStrictTicketWithRevision();
+  const second = await issueStrictTicketWithRevision();
+  const initialRevision = first.revision;
+  expect(
+    initialRevision,
+    "ticket response must include the installed bundle revision",
+  ).not.toBe("");
+  expect(second.revision).toBe(initialRevision);
+  const oldUnusedTicket = (await issueStrictTicketWithRevision()).ticket;
+
+  const workRoot = mkdtempSync(path.join(tmpdir(), "freenet-u01-"));
+  const workDir = path.join(workRoot, "site");
+  cpSync(e.webappDir, workDir, { recursive: true });
+  const indexFile = path.join(workDir, "index.html");
+  writeFileSync(
+    indexFile,
+    `${readFileSync(indexFile, "utf8")}\n<!-- u01 revision probe -->\n`,
+  );
+
+  const contextA = await browser.newContext();
+  const contextB = await browser.newContext();
+  let restored = false;
+  try {
+    const pageA = await contextA.newPage();
+    const pageB = await contextB.newPage();
+    await pageA.goto(contractOriginUrl!);
+    await pageB.goto(contractOriginUrl!);
+
+    const sockA = await openPersistentAuthSocket(
+      pageA,
+      commandPaths[0],
+      first.ticket,
+    );
+    expect(
+      sockA.outcome,
+      `tab A auth close=${sockA.closeCode} msgs=${sockA.messages.join(",")}`,
+    ).toBe("ready");
+    const sockB = await openPersistentAuthSocket(
+      pageB,
+      commandPaths[0],
+      second.ticket,
+    );
+    expect(
+      sockB.outcome,
+      `tab B auth close=${sockB.closeCode} msgs=${sockB.messages.join(",")}`,
+    ).toBe("ready");
+
+    const baselineA = await socketSendAwaitMessage(pageA, sockA.key, "{}");
+    const baselineB = await socketSendAwaitMessage(pageB, sockB.key, "{}");
+    expect(baselineA.event, `baseline A=${JSON.stringify(baselineA)}`).toBe(
+      "message",
+    );
+    expect(baselineB.event, `baseline B=${JSON.stringify(baselineB)}`).toBe(
+      "message",
+    );
+
+    const updated = await publishBundleAndAwaitRevision(
+      e,
+      workDir,
+      (revision) => revision !== initialRevision,
+    );
+    expect(updated.revision).not.toBe(initialRevision);
+
+    // Both previously authenticated sessions must fail closed after the node
+    // records the new digest and fires its revocation callback.
+    const [afterA, afterB] = await Promise.all([
+      socketSendAwaitClose(pageA, sockA.key, "{}"),
+      socketSendAwaitClose(pageB, sockB.key, "{}"),
+    ]);
+    for (const [name, outcome] of [
+      ["tab A", afterA],
+      ["tab B", afterB],
+    ] as const) {
+      expect(
+        outcome.event,
+        `${name} after update=${JSON.stringify(outcome)}`,
+      ).toBe("closed");
+      expect(outcome.closeCode, `${name} close code after update`).toBe(1008);
+      expect(
+        outcome.messages,
+        `${name} revoked session must not answer a command`,
+      ).toEqual([]);
+    }
+
+    // An unused ticket issued against the old revision is invalidated too.
+    const [staleAfterUpdate] = await openAuthSockets(
+      pageA,
+      commandPaths[0],
+      [oldUnusedTicket],
+    );
+    expect(staleAfterUpdate.ready).toBeNull();
+    expect(staleAfterUpdate.outcome).toBe("closed");
+    expect(staleAfterUpdate.closeCode).toBe(1008);
+
+    const rev1Ticket = await issueStrictTicketWithRevision();
+    expect(rev1Ticket.revision).toBe(updated.revision);
+    const sockRev1 = await openPersistentAuthSocket(
+      pageB,
+      commandPaths[0],
+      rev1Ticket.ticket,
+    );
+    expect(
+      sockRev1.outcome,
+      `rev1 auth close=${sockRev1.closeCode} msgs=${sockRev1.messages.join(",")}`,
+    ).toBe("ready");
+    const rev1Unused = (await issueStrictTicketWithRevision()).ticket;
+
+    // Roll the bundle content back to the original digest. The same transition
+    // must retire the rev1 session/ticket and must not revive the old grant.
+    const rolledBack = await publishBundleAndAwaitRevision(
+      e,
+      e.webappDir,
+      (revision) => revision === initialRevision,
+    );
+    restored = true;
+    expect(rolledBack.revision).toBe(initialRevision);
+
+    const afterRollback = await socketSendAwaitClose(
+      pageB,
+      sockRev1.key,
+      "{}",
+    );
+    expect(
+      afterRollback.event,
+      `rev1 session after rollback=${JSON.stringify(afterRollback)}`,
+    ).toBe("closed");
+    expect(afterRollback.closeCode, "rollback must close the rev1 session").toBe(
+      1008,
+    );
+    expect(afterRollback.messages).toEqual([]);
+
+    const [rev1AfterRollback] = await openAuthSockets(
+      pageB,
+      commandPaths[0],
+      [rev1Unused],
+    );
+    expect(rev1AfterRollback.ready).toBeNull();
+    expect(rev1AfterRollback.outcome).toBe("closed");
+    expect(rev1AfterRollback.closeCode).toBe(1008);
+
+    const [oldTicketAfterRollback] = await openAuthSockets(
+      pageA,
+      commandPaths[0],
+      [oldUnusedTicket],
+    );
+    expect(
+      oldTicketAfterRollback.ready,
+      "an old-revision ticket must not revive after rollback",
+    ).toBeNull();
+    expect(oldTicketAfterRollback.outcome).toBe("closed");
+    expect(oldTicketAfterRollback.closeCode).toBe(1008);
+
+    const fresh = await issueStrictTicketWithRevision();
+    expect(fresh.revision).toBe(initialRevision);
+    const sockFresh = await openPersistentAuthSocket(
+      pageA,
+      commandPaths[0],
+      fresh.ticket,
+    );
+    expect(
+      sockFresh.outcome,
+      `fresh post-rollback auth close=${sockFresh.closeCode} msgs=${sockFresh.messages.join(",")}`,
+    ).toBe("ready");
+  } finally {
+    if (!restored) {
+      try {
+        // Version is seconds-since-epoch and must strictly increase.
+        await sleep(1_100);
+        publishWebsiteDir(e, e.webappDir);
+        await rawContractRequest(contractOriginUrl!, "/", {}, false).catch(
+          () => null,
+        );
+      } catch {
+        // Best-effort restore; the assertion failure is what matters.
+      }
+    }
+    rmSync(workRoot, { recursive: true, force: true });
+    await contextA.close().catch(() => {});
+    await contextB.close().catch(() => {});
+  }
+});
+
+test("@contract-origin U02 strict: reset uses the exact Clear-Site-Data header, inert confirmation, rejects replay with 410, and leaves contract B intact", async ({
+  page,
+  context,
+}) => {
+  test.skip(
+    !strict,
+    "requires FREENET_STRICT_CONTRACT_ORIGINS=1 (strict reset rollout flag)",
+  );
+  test.skip(
+    !contractOriginUrl ||
+      !contractOriginUrlB ||
+      !nodeOriginUrl ||
+      !contractKeyA,
+    "requires FREENET_CONTRACT_ORIGIN_URL, FREENET_CONTRACT_ORIGIN_URL_B, " +
+      "FREENET_NODE_ORIGIN_URL and FREENET_CONTRACT_ORIGIN_KEY_A from the Rust harness",
+  );
+  await page.goto(contractOriginUrl!);
+  const cachesSupported = await page.evaluate(() => "caches" in window);
+  await seedStorage(page, "A");
+  await page.goto(contractOriginUrlB!);
+  await seedStorage(page, "B");
+
+  const nodePage = await context.newPage();
+  try {
+    const permissionUrl = new URL(
+      "/permission/contract-origins",
+      nodeOriginUrl!,
+    ).href;
+    const resp = await nodePage.goto(permissionUrl);
+    const status = resp?.status() ?? 0;
+    if (status === 404) {
+      test.skip(
+        true,
+        "GET /permission/contract-origins not implemented on this node (404)",
+      );
+      return;
+    }
+    if (status === 503) {
+      test.skip(true, "Permission Center unavailable on this node (503)");
+      return;
+    }
+    expect(status, "Permission Center page status").toBe(200);
+
+    const cleared = await submitAppForm(
+      nodePage,
+      "/permission/contract-origins/clear-data",
+      contractKeyA!,
+    );
+    expect(cleared.status, `clear-data response: ${cleared.body}`).toBeLessThan(
+      400,
+    );
+    expect(
+      cleared.body,
+      "clear-data page must say browser cleanup is still pending",
+    ).toContain("cleanup pending");
+    expect(cleared.body).toContain(
+      "Nothing in the browser has been deleted yet",
+    );
+
+    const resetForm = await nodePage.evaluate(() => {
+      const form = document.querySelector(
+        'form[action$="/__freenet/reset"]',
+      ) as HTMLFormElement | null;
+      if (!form) return null;
+      const tokenEl = form.querySelector(
+        'input[name="token"]',
+      ) as HTMLInputElement | null;
+      return {
+        action: form.action,
+        method: (form.getAttribute("method") ?? "get").toUpperCase(),
+        token: tokenEl?.value ?? "",
+      };
+    });
+    expect(
+      resetForm,
+      "clear-data confirmation page must expose a reset form",
+    ).not.toBeNull();
+    expect(resetForm!.method).toBe("POST");
+    expect(new URL(resetForm!.action).origin).toBe(
+      new URL(contractOriginUrl!).origin,
+    );
+    expect(new URL(resetForm!.action).pathname).toBe("/__freenet/reset");
+    expect(resetForm!.token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+
+    const [resetResponse] = await Promise.all([
+      nodePage.waitForResponse(
+        (r) =>
+          r.request().method() === "POST" && r.url() === resetForm!.action,
+        { timeout: 15_000 },
+      ),
+      nodePage
+        .locator(
+          'form[action$="/__freenet/reset"] button[type="submit"], form[action$="/__freenet/reset"] button',
+        )
+        .first()
+        .click(),
+    ]);
+    const resetRequestHeaders = await resetResponse.request().allHeaders();
+    expect(
+      resetRequestHeaders["origin"],
+      "reset POST must come from the node origin",
+    ).toBe(new URL(nodeOriginUrl!).origin);
+    expect(resetResponse.status()).toBe(200);
+    const resetHeaders = await resetResponse.allHeaders();
+    const clearSiteData = resetHeaders["clear-site-data"] ?? "";
+    expect(clearSiteData, "exact Clear-Site-Data value").toBe(
+      '"storage", "cache"',
+    );
+    expect(clearSiteData).not.toContain("*");
+    expect(clearSiteData.toLowerCase()).not.toContain("cookies");
+    expect(
+      resetHeaders["content-security-policy"] ?? "",
+      "reset response must be script-free inert HTML",
+    ).toContain("default-src 'none'");
+    expect(resetHeaders["x-frame-options"]).toBe("DENY");
+
+    const resetBody = await resetResponse.text();
+    expect(resetBody).not.toMatch(/<script\b/i);
+    expect(resetBody).toContain("pending");
+    expect(
+      resetBody,
+      "reset response must not falsely claim deletion",
+    ).toContain("cannot prove");
+    expect(resetBody).not.toMatch(/successfully (deleted|cleared)/i);
+
+    const replay = await rawContractPostForm(
+      contractOriginUrl!,
+      "/__freenet/reset",
+      new URL(nodeOriginUrl!).origin,
+      { token: resetForm!.token },
+    );
+    expect(
+      replay.status,
+      "replaying a consumed reset token must be rejected with 410",
+    ).toBe(410);
+    expect(replay.headers["clear-site-data"]).toBeUndefined();
+    expect(replay.body).not.toMatch(/<script\b/i);
+    expect(replay.body).toContain("Nothing was cleared");
+
+    // Clear-Site-Data targets only the responding contract origin, so B's
+    // independent origin storage must survive unchanged.
+    await page.goto(contractOriginUrlB!);
+    expect(await readStorage(page)).toEqual({
+      local: "B",
+      idb: "B",
+      cache: cachesSupported ? "B" : null,
+    });
+
+    // Observe A after the browser processed the response. Whether the engine
+    // applied the request is reported, not treated as proof of deletion (the
+    // RFC says a response alone cannot prove it).
+    await page.goto(contractOriginUrl!);
+    const aAfter = await readStorage(page);
+    test.info().annotations.push({
+      type: "browser-observation",
+      description:
+        `Clear-Site-Data on ${test.info().project.name}: ` +
+        `local=${String(aAfter.local)} idb=${String(aAfter.idb)} ` +
+        `cache=${String(aAfter.cache)}`,
+    });
+  } finally {
+    await nodePage.close();
   }
 });

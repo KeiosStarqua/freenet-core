@@ -1244,6 +1244,14 @@ async fn contract_origin_via_playwright() -> anyhow::Result<()> {
         let node_shell = shell_url.clone();
         let key_a = contract_key.clone();
         let key_b_env = key_b.clone();
+        // Prerequisites for the U01 revision-invalidation spec: it republishes
+        // the fixture through the same `fdev website` path and isolated key
+        // store the harness used, while two browser contexts stay open.
+        let node_ws = ws_url.clone();
+        let fdev_bin = fdev_bin().display().to_string();
+        let fdev_config_home = config_home.path().display().to_string();
+        let fixture_key_name = FIXTURE_KEY_NAME.to_string();
+        let fixture_webapp_dir = fixture_webapp_dir().display().to_string();
         // FREENET_STRICT_CONTRACT_ORIGINS is read by the node in-process and
         // inherited by `npx playwright test`; forward it explicitly too so the
         // child gets it even if that default inheritance ever changes.
@@ -1256,6 +1264,11 @@ async fn contract_origin_via_playwright() -> anyhow::Result<()> {
                 ("FREENET_NODE_SHELL_URL", node_shell),
                 ("FREENET_CONTRACT_ORIGIN_KEY_A", key_a),
                 ("FREENET_CONTRACT_ORIGIN_KEY_B", key_b_env),
+                ("FREENET_NODE_WS_URL", node_ws),
+                ("FREENET_FDEV_BIN", fdev_bin),
+                ("FREENET_FDEV_CONFIG_HOME", fdev_config_home),
+                ("FREENET_FIXTURE_KEY_NAME", fixture_key_name),
+                ("FREENET_FIXTURE_WEBAPP_DIR", fixture_webapp_dir),
             ];
             if let Some(strict) = strict_env {
                 env.push(("FREENET_STRICT_CONTRACT_ORIGINS", strict));

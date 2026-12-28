@@ -28,11 +28,12 @@ use serde::Deserialize;
 use tokio::time::Instant;
 
 use super::HostedMode;
+use super::contract_security::managed_browser::{ManagedStatusView, managed_status_view};
 use super::contract_security::reset::ResetTokenStore;
 use super::contract_security::revision::{RevisionRegistry, RevisionSnapshot};
 use super::contract_security::{
-    GrantDecision, ParsedManifest, Principal, ProfileId, SecurityCore, TICKET_TTL, ValidatedOrigin,
-    WS_TICKET_AUDIENCE, local_profile_id,
+    GrantCheck, GrantDecision, ParsedManifest, Principal, ProfileId, ScopeSet, SecurityCore,
+    TICKET_TTL, ValidatedOrigin, WS_TICKET_AUDIENCE, effective_scopes, local_profile_id,
 };
 use crate::client_events::types::is_loopback_source;
 
@@ -58,6 +59,10 @@ pub(crate) fn routes() -> Router {
         .route(
             "/v1/contract-security/revoke",
             post(revoke_native).layer(refused()),
+        )
+        .route(
+            "/v1/contract-security/managed-status",
+            get(managed_status).layer(refused()),
         )
         .route(
             "/permission/contract-origins",
@@ -483,6 +488,55 @@ async fn issue_ticket(
         return json_refuse(StatusCode::BAD_REQUEST, "invalid host");
     };
     let profile = local_profile_id();
+    let now = Instant::now();
+    if !security.grants.is_available() {
+        return json_refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "grant storage is unavailable",
+        );
+    }
+    let manifest_scopes = manifest.scope_set();
+    let mut user_grants = ScopeSet::new();
+    for scope in &manifest_scopes {
+        match security.grants.check_record(
+            &profile,
+            &app,
+            revision,
+            scope.scope,
+            &scope.canonical_resource(),
+            now,
+        ) {
+            GrantCheck::StorageUnavailable => {
+                return json_refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "grant storage is unavailable",
+                );
+            }
+            GrantCheck::Deny => {}
+            GrantCheck::Allow { .. } => {
+                user_grants.insert(scope.clone());
+            }
+            GrantCheck::Missing | GrantCheck::Expired => {
+                // The native loopback launch is the explicit approval for this
+                // revision; remember it so later launches need not re-approve.
+                if security
+                    .grants
+                    .remember_scope_grant(&profile, &app, revision, scope, now, None)
+                    .is_err()
+                {
+                    return json_refuse(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "grant storage is unavailable",
+                    );
+                }
+                user_grants.insert(scope.clone());
+            }
+        }
+    }
+    let effective = effective_scopes(&manifest, &manifest_scopes, &user_grants, &manifest_scopes);
+    if effective.is_empty() {
+        return json_refuse(StatusCode::FORBIDDEN, "no approved scopes for this app");
+    }
     let epoch = security.grants.epoch(&profile, &app);
     let principal = Principal::new(
         profile,
@@ -491,8 +545,7 @@ async fn issue_ticket(
         ValidatedOrigin::for_contract(&app, port),
         epoch,
     );
-    let scopes = manifest.scope_set();
-    match security.issue_ticket(principal, scopes, WS_TICKET_AUDIENCE, Instant::now()) {
+    match security.issue_ticket(principal, effective, WS_TICKET_AUDIENCE, now) {
         Ok(issued) => json_ok(serde_json::json!({
             "ticket": issued.expose(),
             "expires_in_secs": TICKET_TTL.as_secs(),
@@ -540,6 +593,22 @@ async fn revoke_native(
     }))
 }
 
+async fn managed_status(
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(refusal) = native_gate(connect_info.as_ref(), &headers) {
+        return refusal;
+    }
+    match serde_json::to_value(managed_status_view()) {
+        Ok(value) => json_ok(value),
+        Err(_) => json_refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not serialize managed browser status",
+        ),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Permission Center (node-owned UI)
 // ---------------------------------------------------------------------------
@@ -565,7 +634,8 @@ async fn permission_center_page(
     let profile = local_profile_id();
     let snapshots = registry.snapshot();
     let nonce = mint_nonce();
-    let html = render_permission_center(&nonce, &snapshots, &security, &profile);
+    let managed = managed_status_view();
+    let html = render_permission_center(&nonce, &snapshots, &security, &profile, &managed);
     html_response(StatusCode::OK, html)
 }
 
@@ -574,6 +644,7 @@ fn render_permission_center(
     snapshots: &[RevisionSnapshot],
     security: &SecurityCore,
     profile: &ProfileId,
+    managed: &ManagedStatusView,
 ) -> String {
     let nonce = html_escape(nonce);
     let mut html = String::new();
@@ -724,6 +795,8 @@ fn render_permission_center(
         html.push_str("</section>");
     }
 
+    html.push_str(&render_managed_browser_section(managed));
+
     html.push_str(
         "<section><h2>Access and browser data</h2>\
          <p><strong>Revoke app access</strong> changes node decisions immediately and closes node sessions \
@@ -742,6 +815,50 @@ fn render_permission_center(
     );
     html.push_str("</main></body></html>");
     html
+}
+
+fn render_managed_browser_section(status: &ManagedStatusView) -> String {
+    let mut out = String::from("<section><h2>Managed browser mode</h2>");
+    if status.available {
+        out.push_str(
+            "<p><strong>Managed browser mode: available.</strong> Linux pilot prerequisites \
+             (unshare, user/network namespaces, managed supervisor and browser binaries) are \
+             present. No managed browser is active until a trusted local launcher explicitly \
+             starts one.</p>",
+        );
+    } else {
+        out.push_str("<p><strong>Managed browser mode: unavailable.</strong> Reason: <code>");
+        out.push_str(&html_escape(
+            status.reason.as_deref().unwrap_or("prerequisites not met"),
+        ));
+        out.push_str("</code></p>");
+    }
+    out.push_str(
+        "<p><strong>Ordinary browser mode</strong> is the node's normal browser view. It does \
+         <strong>not</strong> provide OS-level network confinement; the browser-only guarantee \
+         treats a process controlling the browser or the user's OS as outside its scope. \
+         <strong>Managed browser mode</strong> runs a per-app browser process tree in a Linux \
+         user+network namespace with a loopback-only proxy, inherited app-bound IPC and a \
+         dedicated profile removed on revoke/drop by default.</p>",
+    );
+    out.push_str(
+        "<p>Managed mode is never enabled silently, and a managed launch is refused when \
+         managed mode is unavailable; the node never falls back to ordinary mode. This page does \
+         not start a browser. Launching managed mode requires trusted local launcher/CLI \
+         integration (see <code>docs/managed-browser.md</code>).</p>",
+    );
+    if status.available {
+        out.push_str(
+            "<p><button type=\"button\" disabled>Managed launch is started by the trusted local \
+             launcher, not this page</button></p>",
+        );
+    } else {
+        out.push_str(
+            "<p><button type=\"button\" disabled>Managed launch refused (unavailable)</button></p>",
+        );
+    }
+    out.push_str("</section>");
+    out
 }
 
 async fn permission_revoke(
@@ -1468,6 +1585,105 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    #[tokio::test]
+    async fn managed_status_route_gate_and_honest_json() {
+        let (security, registry) = populated();
+        let router = build_router(security.clone(), registry.clone());
+        let req = || {
+            Request::get("/v1/contract-security/managed-status")
+                .header("host", HOST)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (status, headers, body) = send(&router, req()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["mode"], "ordinary");
+        assert_eq!(json["fallback_to_ordinary_allowed"], false);
+        assert_eq!(json["profile_retention"], "delete_on_drop");
+        assert_eq!(json["confinement"]["network_namespace"], false);
+        assert_eq!(json["confinement"]["loopback_proxy_only"], false);
+        assert_eq!(json["confinement"]["ipc_authenticated"], false);
+        assert!(json["available"].is_boolean());
+        assert_eq!(
+            json["reason"].is_string(),
+            !json["available"].as_bool().unwrap()
+        );
+
+        let lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 9)), 40000);
+        let lan_router = router_with(security.clone(), registry.clone(), lan, false);
+        assert_eq!(send(&lan_router, req()).await.0, StatusCode::FORBIDDEN);
+
+        let hosted = router_with(security.clone(), registry.clone(), loopback(), true);
+        assert_eq!(send(&hosted, req()).await.0, StatusCode::FORBIDDEN);
+
+        let with_origin = Request::get("/v1/contract-security/managed-status")
+            .header("host", HOST)
+            .header("origin", SELF_ORIGIN)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&router, with_origin).await.0, StatusCode::FORBIDDEN);
+
+        let with_fetch = Request::get("/v1/contract-security/managed-status")
+            .header("host", HOST)
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&router, with_fetch).await.0, StatusCode::FORBIDDEN);
+
+        let forwarded = Request::get("/v1/contract-security/managed-status")
+            .header("host", HOST)
+            .header("x-forwarded-for", "127.0.0.1")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&router, forwarded).await.0, StatusCode::FORBIDDEN);
+
+        let wrong_host = Request::get("/v1/contract-security/managed-status")
+            .header("host", "evil.example:7509")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&router, wrong_host).await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn managed_browser_panel_is_escaped_and_distinguishes_modes() {
+        use crate::server::contract_security::managed_browser::{
+            RetentionPolicy, SandboxStatus, managed_status_view_from_probe,
+        };
+
+        let unavailable = managed_status_view_from_probe(
+            SandboxStatus::unavailable("blocked <script>alert(1)</script> & \"quoted\""),
+            RetentionPolicy::Retain,
+        );
+        let html = render_managed_browser_section(&unavailable);
+        assert!(html.contains("Managed browser mode"));
+        assert!(html.contains("unavailable"));
+        assert!(
+            html.contains("blocked &lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;quoted&quot;")
+        );
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("Ordinary browser mode"));
+        assert!(html.contains("does <strong>not</strong> provide OS-level network confinement"));
+        assert!(html.contains("never falls back to ordinary mode"));
+        assert!(html.contains("Managed launch refused"));
+        assert!(!html.contains("<form"));
+
+        let available = managed_status_view_from_probe(
+            SandboxStatus::available(),
+            RetentionPolicy::DeleteOnDrop,
+        );
+        let html = render_managed_browser_section(&available);
+        assert!(html.contains("available"));
+        assert!(html.contains("No managed browser is active"));
+        assert!(html.contains("never falls back to ordinary mode"));
+        assert!(html.contains("trusted local launcher"));
+        assert!(!html.contains("<form"));
+    }
+
     #[test]
     fn malformed_manifest_diagnostic_is_escaped() {
         let err = ManifestError::MalformedEntry("<script>".into());
@@ -1489,5 +1705,191 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(send(&router, req).await.0, StatusCode::FORBIDDEN);
+    }
+
+    fn two_scope_manifest(app: &ContractInstanceId) -> ParsedManifest {
+        ParsedManifest::from_optional_bytes(
+            Some(
+                br#"{"version":1,"requests":[
+                    {"op":"contract.read","target":"self"},
+                    {"op":"contract.update","target":"self"}
+                ]}"#,
+            ),
+            app,
+        )
+    }
+
+    #[tokio::test]
+    async fn ticket_issuance_fails_closed_when_grant_storage_is_unavailable() {
+        let (security, registry) = populated();
+        security.grants.set_available(false);
+        let router = build_router(security.clone(), registry);
+        assert_eq!(
+            send(&router, ticket_req()).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(security.tickets.is_empty(), "no ticket may be minted");
+    }
+
+    #[tokio::test]
+    async fn ticket_scopes_are_effective_scopes_and_denials_persist() {
+        let security = Arc::new(SecurityCore::new());
+        let registry = Arc::new(RevisionRegistry::new());
+        registry.record(app_id(), digest(), two_scope_manifest(&app_id()));
+        security
+            .grants
+            .deny(
+                local_profile_id(),
+                app_id(),
+                digest(),
+                Scope::ContractRead,
+                app_id().encode(),
+                Instant::now(),
+                None,
+            )
+            .unwrap();
+        let router = build_router(security.clone(), registry);
+
+        let (status, _, body) = send(&router, ticket_req()).await;
+        assert_eq!(status, StatusCode::OK);
+        let ticket = serde_json::from_str::<serde_json::Value>(&body).unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected = Principal::new(
+            local_profile_id(),
+            app_id(),
+            digest(),
+            ValidatedOrigin::for_contract(&app_id(), 7509),
+            0,
+        );
+        let session = security
+            .exchange_ticket(&ticket, &expected, WS_TICKET_AUDIENCE, Instant::now())
+            .expect("ticket exchanges");
+        let scopes = session.scopes();
+        assert!(
+            scopes
+                .iter()
+                .all(|grant| grant.scope != Scope::ContractRead)
+        );
+        assert!(
+            scopes
+                .iter()
+                .any(|grant| grant.scope == Scope::ContractUpdate),
+            "missing scope is remembered and included"
+        );
+        assert_eq!(
+            security.grants.check_record(
+                &local_profile_id(),
+                &app_id(),
+                digest(),
+                Scope::ContractRead,
+                &app_id().encode(),
+                Instant::now(),
+            ),
+            GrantCheck::Deny,
+            "explicit denial stays persisted"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_scope_is_remembered_then_ticket_is_issued() {
+        let (security, registry) = populated();
+        let router = build_router(security.clone(), registry);
+        let (status, _, _) = send(&router, ticket_req()).await;
+        assert_eq!(status, StatusCode::OK);
+        let record = security
+            .grants
+            .records_for_app(&local_profile_id(), &app_id());
+        assert_eq!(record.len(), 1);
+        assert_eq!(record[0].operation, Scope::ContractRead);
+        assert_eq!(record[0].decision, GrantDecision::Allow);
+        assert!(
+            security
+                .grants
+                .check_record(
+                    &local_profile_id(),
+                    &app_id(),
+                    digest(),
+                    Scope::ContractRead,
+                    &app_id().encode(),
+                    Instant::now(),
+                )
+                .is_allowed()
+        );
+    }
+
+    #[tokio::test]
+    async fn revoked_grant_requires_fresh_launch_with_new_epoch() {
+        let (security, registry) = populated();
+        let router = build_router(security.clone(), registry);
+
+        let (_, _, body) = send(&router, ticket_req()).await;
+        let old_ticket = serde_json::from_str::<serde_json::Value>(&body).unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let old_expected = Principal::new(
+            local_profile_id(),
+            app_id(),
+            digest(),
+            ValidatedOrigin::for_contract(&app_id(), 7509),
+            0,
+        );
+
+        let revoke = Request::post("/v1/contract-security/revoke")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "app": app_id().encode() }).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(send(&router, revoke).await.0, StatusCode::OK);
+        assert_eq!(security.grants.epoch(&local_profile_id(), &app_id()), 1);
+        assert!(security.grants.is_empty());
+
+        // The old captured ticket is invalid under the new epoch.
+        let (_, _, body) = send(&router, ticket_req()).await;
+        let fresh_ticket = serde_json::from_str::<serde_json::Value>(&body).unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            security
+                .exchange_ticket(
+                    &old_ticket,
+                    &old_expected,
+                    WS_TICKET_AUDIENCE,
+                    Instant::now()
+                )
+                .is_err()
+        );
+        // A fresh launch re-approves under the current epoch only.
+        assert!(
+            security
+                .exchange_ticket(
+                    &fresh_ticket,
+                    &old_expected,
+                    WS_TICKET_AUDIENCE,
+                    Instant::now()
+                )
+                .is_err()
+        );
+        let new_expected = Principal::new(
+            local_profile_id(),
+            app_id(),
+            digest(),
+            ValidatedOrigin::for_contract(&app_id(), 7509),
+            1,
+        );
+        let session = security
+            .exchange_ticket(
+                &fresh_ticket,
+                &new_expected,
+                WS_TICKET_AUDIENCE,
+                Instant::now(),
+            )
+            .expect("fresh ticket exchanges under new epoch");
+        assert_eq!(session.principal().epoch(), 1);
     }
 }

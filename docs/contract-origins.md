@@ -49,35 +49,93 @@ case-insensitive while the base58 contract key is not.
   `X-Forwarded-*`). The hostname itself resolves only to loopback.
 - **Exact same-origin WebSocket.** On a contract host, `Origin: null` or a
   loopback origin on another host/port (for example a local dev server) is
-  refused; only the contract's own `http(s)://<host>:<port>` is accepted.
+  refused; only the contract's own `http://<host>:<port>` origin is accepted.
 - Contract-origin pages cannot reach node-wide APIs or another contract:
   paths are confined to the host's contract, and cross-contract
   `/v{1,2}/contract/web/<other>/` navigations are redirected to the target
   contract's own origin (`http://<base32(other)>.localhost:<port>/...`).
 
-## Strict response policy (pilot flag)
+## Strict mode (pilot flag)
 
-`FREENET_STRICT_CONTRACT_ORIGINS=1` (also `true`/`yes`) enables the RFC §3
-response policy for contract-origin documents and assets: a single strict CSP
-(`default-src 'none'`, `script-src 'self'`, `base-uri 'none'`,
-`form-action 'none'`, `frame-ancestors 'none'`, `worker-src 'none'`, …),
-default-deny `Permissions-Policy`, COOP/CORP, `nosniff`, `X-Frame-Options:
-DENY`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. Unknown
-binary content types are served as attachments, and the ambient
-`window.__FREENET_AUTH_TOKEN__` injection is omitted. Default (flag off) keeps
-the previous CSP and token behavior. See
-`freenet-contract-origin-security.md` for the full spec.
+`FREENET_STRICT_CONTRACT_ORIGINS=1` (also `true`/`yes`, case-insensitive;
+`0`/`false`/unset/anything else off) is read from the node process environment
+per call; there is no CLI/config flag. It applies to contract-origin hosts
+only, and enables:
 
-`server/contract_security/` holds the PR3 security core (typed operations,
-manifest parsing, single-use tickets, sessions, grants/epochs and rate
-limiters) with unit tests; it is not yet wired to the WebSocket/launcher flow.
+- **Strict response policy (RFC §3):** a single strict CSP
+  (`default-src 'none'`, `script-src 'self'`, `base-uri 'none'`,
+  `form-action 'none'`, `frame-ancestors 'none'`, `worker-src 'none'`, …),
+  default-deny `Permissions-Policy`, COOP/CORP, `nosniff`, `X-Frame-Options:
+  DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, stripping
+  of bundle `Set-Cookie`/`Location`/CORS headers, and `Content-Disposition:
+  attachment` for unknown/unsafe content types. The ambient
+  `window.__FREENET_AUTH_TOKEN__` injection is omitted. Inline/eval/blob/data/
+  workers/Wasm-compilation apps break until updated.
+- **WebSocket auth bootstrap and operation authorization (RFC §4–§6):**
+  contract-origin WebSockets must send a JSON auth frame with a single-use
+  30-second ticket (minted by the loopback-only native endpoint
+  `POST /v1/contract-security/tickets` for a verified bundle revision and its
+  manifest), then receive a `ready` frame; the session lasts 15 minutes
+  absolute / 5 minutes idle, and each decoded browser command is classified and
+  checked against the session's scopes before dispatch. Pre-auth commands are
+  rejected (close 1008). See [contract-origin-security.md](contract-origin-security.md)
+  for the exact protocol, limits, and caveats.
+
+With the flag off (default), contract-origin responses and WebSockets keep the
+legacy CSP, ambient auth token, and Host-header-bound identity; routing and
+admission limits still apply. Turning the flag off does not revoke remembered
+grants (the persistent grant file is still loaded on local nodes); restarting
+the node only invalidates in-memory tickets/sessions. Revoke in the Permission
+Center before rollback if grants must be dropped.
+
+Other implemented strict-mode components:
+
+- Bundle manifest `freenet-manifest.json` (version 1, 16 KiB/32 entries,
+  absent = public rendering only, malformed disables privileged launch):
+  see [contract-origin-manifest.md](contract-origin-manifest.md).
+- Persistent grants at `<secrets_dir>/contract_origin_grants.json` (versioned
+  JSON, atomic 0600 writes, per-app epochs, reloaded on restart, invalidated on
+  verified bundle revision change/rollback): see
+  [contract-origin-security.md](contract-origin-security.md).
+- Node-authored Permission Center at `/permission/contract-origins` on the node
+  origin: per-app revision/manifest/session/grant display, revoke app/all
+  (`POST /permission/contract-origins/revoke`, CSRF nonce + node Origin), and
+  “Erase app browser data” (`POST /permission/contract-origins/clear-data`)
+  which revokes first then offers an explicit single-use form to
+  `POST /__freenet/reset` on the contract origin returning
+  `Clear-Site-Data: "storage", "cache"` (no wildcard/cookies; cleanup is
+  pending/manual, a response cannot prove deletion). Native
+  `POST /v1/contract-security/revoke` revokes a single app without clearing
+  browser data. Managed browser availability is shown on the Permission Center
+  and `GET /v1/contract-security/managed-status` (native loopback/no-Origin
+  gate).
+- Optional external fetch broker is implemented but constructed **disabled with
+  an empty endpoint registry** in `server.rs`; no real endpoints/config wiring
+  exists yet: see [external-fetch-broker.md](external-fetch-broker.md).
+- Managed browser mode is a partial Linux pilot module (availability probe,
+  launch plan/profile cleanup, status UI); the privileged supervisor/proxy
+  helper and launcher wiring are not implemented, and ordinary browser mode has
+  no OS-level network confinement: see [managed-browser.md](managed-browser.md)
+  and [`contract-origin-security-progress.md`](contract-origin-security-progress.md)
+  for the current implementation/test status.
 
 ## Known limitations (follow-ups)
 
 - Permission prompts (delegate `RequestUserInput`) and notification consent
   are still rendered by the shell on the node origin; a contract-origin page
   has no shell overlay yet.
-- Hosted mode and custom domains continue to use the shell/iframe path.
+- Hosted mode and custom domains continue to use the shell/iframe path and are
+  not covered by strict mode (hosted nodes refuse the contract-security routes
+  and do not install the contract-origin router).
 - Contract-authored absolute links carrying `/v1/contract/web/<key>/` work on
   their own origin, but aliases and `freenet open` are not yet pointed at
   contract-origin URLs.
+- Additional strict-mode gaps: no interactive approval/ticket prompt and
+  ticket issuance uses manifest scopes directly (no node-policy/user-grant
+  intersection); no execution-boundary permit check outside the WebSocket gate;
+  no trusted-open gate before cold fetch for unknown contracts and the
+  new-cold-key rate limit is not wired; reset token revision digest is not
+  verified at consumption; no quarantine UI; no broker endpoints or managed
+  browser supervisor. The external browser SDK still needs migration to the
+  strict auth/ready handshake. See [contract-origin-security.md](contract-origin-security.md)
+  §10 for the full list.

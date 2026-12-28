@@ -97,6 +97,26 @@ impl RevisionRegistry {
         }
     }
 
+    /// Record a revision when the caller cleared the entry while rewriting the
+    /// bundle directory, carrying the digest observed before the clear so the
+    /// revision-change callback still fires on a real update/rollback.
+    pub fn record_transition(
+        &self,
+        contract: ContractInstanceId,
+        digest: BundleDigest,
+        manifest: ParsedManifest,
+        previous: Option<BundleDigest>,
+    ) {
+        self.entries
+            .insert(contract, RevisionRecord { digest, manifest });
+        if let Some(old_digest) = previous.filter(|old| *old != digest) {
+            let callback = self.on_revision_change.read().clone();
+            if let Some(callback) = callback {
+                callback(contract, old_digest, digest);
+            }
+        }
+    }
+
     pub fn current_digest(&self, contract: &ContractInstanceId) -> Option<BundleDigest> {
         self.entries.get(contract).map(|entry| entry.digest)
     }

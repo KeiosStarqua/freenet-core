@@ -864,6 +864,7 @@ async fn serve_client_api_in_impl(
     security.grants = contract_security::GrantStore::load_or_default(&grants_path);
     let security_core = Arc::new(security);
     let revision_registry = gw.revision_registry();
+    let revision_registry_outer = revision_registry.clone();
     contract_security::revision::wire_revision_revocation(
         &revision_registry,
         security_core.clone(),
@@ -1022,8 +1023,11 @@ async fn serve_client_api_in_impl(
         contract_origins::wrap_router_with_expected_port(router, contract_origin_port)
     };
     // Must sit OUTSIDE the contract-origin wrapper so the middleware can see
-    // the single-use reset authorization store on `/__freenet/reset`.
-    let router = router.layer(Extension(reset_tokens));
+    // the single-use reset authorization store and current revision on
+    // `/__freenet/reset`.
+    let router = router
+        .layer(Extension(reset_tokens))
+        .layer(Extension(revision_registry_outer));
     let router = apply_outer_layers(router, !config.address.is_loopback(), allowed_source_cidrs);
 
     serve_dual_stack(ws_socket, router, pre_bound, &mut server_aborts).await?;

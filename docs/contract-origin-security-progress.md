@@ -1,17 +1,21 @@
 # Contract Origin Security RFC — implementation tracker
 
 Source RFC: `/home/keios/Downloads/freenet-contract-origin-security.md`
-Baseline: `0993e207d` (wave 1), current HEAD `db373b3ef`.
-Last updated: 2026-12-28 (wave 2 start)
+Baseline: `0993e207d` (wave 1), current HEAD `f386b5082` (after wave 3/4 integration).
+Last updated: 2026-12-28 (wave 5/6/7 in progress)
 
 Status legend: DONE / PARTIAL / MISSING / VERIFIED (CI evidence).
 
 ## Honest current state
 
-- PR1 routing/validation: implemented in `server/contract_origins.rs` + `server.rs` port wiring; unit tests added; compiles/clippy-clean in CI run 52241198729 (clippy all targets/features) and cross-compile x86_64/aarch64 musl (run 52241198781); unit tests NOT executed on main push.
-- PR2 strict response policy: implemented behind `FREENET_STRICT_CONTRACT_ORIGINS` in `client_api.rs` / `path_handlers.rs`; Playwright strict tests written, not executed yet.
-- PR3 foundation module: `server/contract_security/` added with types, classification, manifest parser, tickets, sessions, grants, limiter + 30 unit tests; **not wired to runtime** at wave 1 end.
-- PR4/PR5/PR6: not implemented at wave 1 end.
+- PR1 routing/validation: implemented (`contract_origins.rs` + `server.rs` port wiring); clippy/Fmt green on main push (CI run 52256320999 for `f386b5082`); cross-compile for `823bd7b77` built linux x86_64/aarch64 + windows (mac runners cancelled); unit tests compile via clippy all-targets but are NOT executed on main push.
+- PR2 strict response policy: implemented behind `FREENET_STRICT_CONTRACT_ORIGINS`; strict Playwright specs written; tests not yet executed on main push.
+- PR3 runtime integration: strict WS AwaitAuth/ticket exchange + operation authorization wired (`websocket.rs`); revision/manifest registry wired (`path_handlers.rs`/`revision.rs`); persistent grants + atomic file + restart semantics (`persistence.rs`/`grants.rs`); revision-change revocation callback wired in `server.rs`; launcher ticket/revoke HTTP routes + Permission Center + `/__freenet/reset` Clear-Site-Data flow implemented (`contract_security_routes.rs`, `reset.rs`, `contract_origins.rs`).
+- PR4 Permission Center: node-authored page, revoke-all/app, reset/clear flow, honest pending/manual messaging, homepage link; storage erase is browser-mediated via Clear-Site-Data and cannot prove deletion (documented).
+- PR5 external fetch broker: module with SSRF/DNS pinning/limits/audit/revocation checks + WS `external.get` JSON integration; **disabled by default with empty registry** in server.rs; real endpoint registry/operator config still needs wiring.
+- PR6 managed browser: Linux pilot planning/launch/cleanup/navigation module implemented with fail-closed probe; supervisor/proxy helper binary and full OS confinement runtime are NOT implemented (documented limitation). Status route/UI/docs in progress (wave 5).
+- Verification: main-push CI only runs Fmt/Clippy (green); actual unit/Playwright execution is pending on a PR/test run. All 18 RFC acceptance tests have NOT yet been executed/passed; broad coverage exists but several (U01/U02/E01/M01) still pending.
+- Known residual gaps: no execution-boundary permit backup in `process_open_request` (WS gate is the enforcing path); hosted mode remains legacy shell/iframe; SDK outside this repo still reads `__FREENET_AUTH_TOKEN__` for legacy non-strict mode; external broker has no configured real endpoints; managed sandbox supervisor absent; some Playwright strict tests require env/harness wiring.
 
 ## RFC requirement matrix
 
@@ -26,22 +30,22 @@ Status legend: DONE / PARTIAL / MISSING / VERIFIED (CI evidence).
 | R-PR2-2 | Strip bundle headers/CORS, attachment unknown types | DONE | `client_api.rs` | yes behind flag | unit | — |
 | R-PR2-3 | Remove ambient `__FREENET_AUTH_TOKEN__` in strict mode | DONE | `path_handlers.rs`, `client_api.rs` | yes behind flag | unit + Playwright (not run) | SDK outside repo still needs update |
 | R-PR3-1 | Capability domain types/classification/manifest/grants/limiter | DONE | `server/contract_security/` | not wired | 30 unit tests (not executed on main) | wire to WS/launcher/runtime |
-| R-PR3-2 | WebSocket AwaitAuth, one-time ticket, Origin binding, expiry/revoke | MISSING | `client_events/websocket.rs` | no | — | wave 2 agent |
-| R-PR3-3 | Trusted launcher/approval + ticket issuance (no HTTP unauth approval) | MISSING | new route module / CLI | no | — | wave 2 agent |
-| R-PR3-4 | Operation authorization before runtime dispatch (all ClientRequest variants) | MISSING | `websocket.rs`, `client_events.rs`, runtime | no | — | wave 2 agent |
-| R-PR3-5 | Bundle digest/revision + manifest read from verified bundle | MISSING | `path_handlers.rs`, `contract_security/revision.rs` | no | — | wave 2 agent |
-| R-PR3-6 | Persistent grants bound to verified revision/epoch, restart reload | MISSING | `contract_security/grants.rs` + storage | no | — | wave 2/3 |
-| R-PR3-7 | Revision invalidation, rollback, quarantine, reset/erase | MISSING | runtime/path_handlers/routes | no | — | wave 2/3 |
-| R-PR3-8 | SDK / browser page handshake update, reconnect, no URL creds | MISSING | client assets / external SDK | no | — | wave 2 agent (browser side) |
-| R-PR4-1 | Permission Center node-owned UI + list/revoke/session control | PARTIAL existing `/permission/apps` for native grants only | `client_api/app_grants.rs`, `permission_prompts.rs` | n/a | existing tests | wave 3 |
-| R-PR4-2 | App identity/revision display, scope prompts, revoke-all, active session kill | MISSING | new routes/UI | no | — | wave 3 |
-| R-PR4-3 | Storage clear (`Clear-Site-Data`), cleanup/erase, quarantine UX | MISSING | contract-origin route + UI | no | — | wave 3 |
-| R-PR5-1 | External fetch broker (registry, typed ops, SSRF policy, limits) | MISSING | new module | no | — | wave 4 |
-| R-PR5-2 | Broker grant/revocation/audit + SDK/tests | MISSING | new module/UI | no | — | wave 4 |
-| R-PR6-1 | Managed Linux browser sandbox (netns, profile, IPC, fail-closed) | MISSING | new module/scripts | no | — | wave 5 |
-| R-PR6-2 | Managed mode UI/status/docs/tests | MISSING | UI/docs | no | — | wave 5 |
-| R-TEST-1 | All 18 RFC acceptance tests executed (R/B/W/U/E/M/C) | MISSING | Playwright/Rust tests | — | partial specs written | run via PR/workflow, not main-push skip |
-| R-DOC-1 | Docs: config, strict mode, permissions, broker, managed mode, migration | PARTIAL | `docs/contract-origins.md` | — | — | expand in final wave |
+| R-PR3-2 | WebSocket AwaitAuth, one-time ticket, Origin binding, expiry/revoke | DONE (code) | `client_events/websocket.rs`, `server.rs` | yes | unit tests written | clippy green; tests not executed yet |
+| R-PR3-3 | Trusted launcher/approval + ticket issuance (no HTTP unauth approval) | DONE native ticket route + Permission Center; approval UI minimal | `contract_security_routes.rs` | yes | route unit tests | loopback/no-Origin/nonce gates; no browser pairing UI yet |
+| R-PR3-4 | Operation authorization before runtime dispatch (all ClientRequest variants) | DONE at strict WS gate; execution-boundary backup missing | `websocket.rs`, `contract_security/classification.rs` | WS yes | unit tests | protocol path enforces authorize_request before send |
+| R-PR3-5 | Bundle digest/revision + manifest read from verified bundle | DONE | `path_handlers.rs`, `contract_security/revision.rs` | yes | unit tests | manifest `freenet-manifest.json`; registry recorded on unpack/serve |
+| R-PR3-6 | Persistent grants bound to verified revision/epoch, restart reload | DONE | `grants.rs`, `persistence.rs`, `server.rs` | yes | unit tests | atomic 0600 JSON under secrets_dir; fail-closed load/save |
+| R-PR3-7 | Revision invalidation, rollback, quarantine, reset/erase | DONE invalidate/rollback/reset/erase; quarantine not exposed as UI/API | `revision.rs`, `server.rs`, `reset.rs`, routes | yes | unit tests | revision digest change calls revoke_app; `/__freenet/reset` Clear-Site-Data |
+| R-PR3-8 | SDK / browser page handshake update, reconnect, no URL creds | PARTIAL | browser WS flow implemented; no TS SDK in repo | yes (server) | tests written | document SDK migration; external SDK update outside repo |
+| R-PR4-1 | Permission Center node-owned UI + list/revoke/session control | DONE `/permission/contract-origins` | `contract_security_routes.rs` | yes | unit + Playwright | nonce CSRF/Origin/loopback gates |
+| R-PR4-2 | App identity/revision display, scope prompts, revoke-all, active session kill | PARTIAL | routes/UI | yes | route tests | display/revoke-all/kill-on-next-op; no full browser consent prompt flow |
+| R-PR4-3 | Storage clear (`Clear-Site-Data`), cleanup/erase, quarantine UX | DONE reset flow; quarantine UX missing | `reset.rs`, `contract_origins.rs`, routes | yes | unit tests | single-use token + form confirmation, honest pending/manual |
+| R-PR5-1 | External fetch broker (registry, typed ops, SSRF policy, limits) | DONE module + WS JSON integration | `external_fetch.rs`, `websocket.rs`, `server.rs` | yes (disabled default, empty registry) | unit tests | endpoint config/registry wiring still operator work |
+| R-PR5-2 | Broker grant/revocation/audit + SDK/tests | PARTIAL | `external_fetch.rs`, `websocket.rs` | WS yes | unit tests | no TS SDK; revocation recheck post-fetch only |
+| R-PR6-1 | Managed Linux browser sandbox (netns, profile, IPC, fail-closed) | PARTIAL module/launch plan; supervisor/proxy absent | `managed_browser.rs` | not wired to CLI | unit tests | netns plan/fail-closed/profile cleanup; real supervisor binary missing |
+| R-PR6-2 | Managed mode UI/status/docs/tests | IN PROGRESS (wave 5 agent) | routes/UI/docs | — | — | status route/panel + docs being added |
+| R-TEST-1 | All 18 RFC acceptance tests executed (R/B/W/U/E/M/C) | PARTIAL | Playwright/Rust tests | — | coverage added | full execution on PR/test workflow still pending |
+| R-DOC-1 | Docs: config, strict mode, permissions, broker, managed mode, migration | IN PROGRESS (wave 7 agent) | docs | — | — | docs/contract-origin-security.md etc being written |
 
 ## RFC acceptance test map (R01-R05, B01-B04, W01-W04, U01-U02, E01, M01, C01)
 

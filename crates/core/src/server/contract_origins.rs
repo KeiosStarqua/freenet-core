@@ -46,6 +46,7 @@ use freenet_stdlib::prelude::ContractInstanceId;
 use tokio::time::Instant;
 
 use super::contract_security::reset::{ResetError, ResetTokenStore};
+use super::contract_security::revision::RevisionRegistry;
 use super::contract_security_routes::{is_form_content_type, parse_form};
 
 /// Request extension marking a request that arrived on a contract-origin host.
@@ -291,6 +292,34 @@ const MAX_RESET_BODY_BYTES: usize = 2048;
 
 const RESET_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
 
+const BASELINE_CSP: &str =
+    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+/// Apply the RFC §3 baseline security headers to node-generated responses.
+fn apply_baseline_security_headers(resp: &mut Response) {
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(BASELINE_CSP),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+}
+
+fn error_response(status: StatusCode, body: &'static str) -> Response {
+    let mut resp = (status, body).into_response();
+    apply_baseline_security_headers(&mut resp);
+    resp
+}
+
 const RESET_SUCCESS_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <title>Freenet browser data cleanup</title></head><body><main>\
 <h1>Browser data cleanup requested</h1>\
@@ -317,19 +346,11 @@ const INERT_DENIED_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-
 /// Node-generated, script-free denial page (no contract code involved).
 fn inert_denied_response() -> Response {
     let mut resp = (StatusCode::FORBIDDEN, INERT_DENIED_HTML).into_response();
-    let headers = resp.headers_mut();
-    headers.insert(
+    resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-        ),
-    );
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_baseline_security_headers(&mut resp);
     resp
 }
 
@@ -389,6 +410,13 @@ async fn handle_reset_request(req: Request, contract: ContractInstanceId) -> Res
     let Some(store) = store else {
         return reset_page_response(StatusCode::SERVICE_UNAVAILABLE, RESET_FAILURE_HTML, false);
     };
+    let registry = req.extensions().get::<Arc<RevisionRegistry>>().cloned();
+    let Some(registry) = registry else {
+        return reset_page_response(StatusCode::SERVICE_UNAVAILABLE, RESET_FAILURE_HTML, false);
+    };
+    let Some(current_revision) = registry.current_digest(&contract) else {
+        return reset_page_response(StatusCode::SERVICE_UNAVAILABLE, RESET_FAILURE_HTML, false);
+    };
     let bytes = match axum::body::to_bytes(req.into_body(), MAX_RESET_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(_) => return reset_refused(StatusCode::PAYLOAD_TOO_LARGE),
@@ -398,7 +426,7 @@ async fn handle_reset_request(req: Request, contract: ContractInstanceId) -> Res
     };
     // HTTP-only state: tokio's clock is what route tests pause/advance.
     let now = Instant::now();
-    match store.consume(&token, &contract, &origin, now) {
+    match store.consume_with_revision(&token, &contract, &origin, Some(current_revision), now) {
         Ok(()) => reset_page_response(StatusCode::OK, RESET_SUCCESS_HTML, true),
         Err(ResetError::Expired | ResetError::Replayed) => reset_refused(StatusCode::GONE),
         Err(_) => reset_refused(StatusCode::FORBIDDEN),
@@ -423,11 +451,10 @@ fn redirect(status: StatusCode, location: &str) -> Response {
         Ok(v) => {
             let mut resp = status.into_response();
             resp.headers_mut().insert(header::LOCATION, v);
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            apply_baseline_security_headers(&mut resp);
             resp
         }
-        Err(_) => StatusCode::BAD_REQUEST.into_response(),
+        Err(_) => error_response(StatusCode::BAD_REQUEST, "invalid redirect target"),
     }
 }
 
@@ -435,8 +462,7 @@ fn method_not_allowed(allow: &'static str) -> Response {
     let mut resp = StatusCode::METHOD_NOT_ALLOWED.into_response();
     resp.headers_mut()
         .insert(header::ALLOW, HeaderValue::from_static(allow));
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_baseline_security_headers(&mut resp);
     resp
 }
 
@@ -444,8 +470,7 @@ fn upgrade_required() -> Response {
     let mut resp = StatusCode::UPGRADE_REQUIRED.into_response();
     resp.headers_mut()
         .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_baseline_security_headers(&mut resp);
     resp
 }
 
@@ -455,8 +480,7 @@ fn rate_limited(retry_after_secs: u64) -> Response {
     if let Ok(value) = HeaderValue::from_str(&retry.to_string()) {
         resp.headers_mut().insert(header::RETRY_AFTER, value);
     }
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_baseline_security_headers(&mut resp);
     resp
 }
 
@@ -801,21 +825,21 @@ async fn contract_origin_middleware(
     let raw_host = match (hosts.next(), hosts.next()) {
         (Some(h), None) => match h.to_str() {
             Ok(value) => value.to_string(),
-            Err(_) => return (StatusCode::BAD_REQUEST, "invalid Host header").into_response(),
+            Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid Host header"),
         },
-        (None, _) => return (StatusCode::BAD_REQUEST, "missing Host header").into_response(),
+        (None, _) => return error_response(StatusCode::BAD_REQUEST, "missing Host header"),
         (Some(_), Some(_)) => {
-            return (StatusCode::BAD_REQUEST, "repeated Host header").into_response();
+            return error_response(StatusCode::BAD_REQUEST, "repeated Host header");
         }
     };
     if raw_host.is_empty() {
-        return (StatusCode::BAD_REQUEST, "empty Host header").into_response();
+        return error_response(StatusCode::BAD_REQUEST, "empty Host header");
     }
     let authority = match parse_contract_authority(&raw_host) {
         Some(authority) => authority,
         None => {
             if looks_like_contract_host(&raw_host) {
-                return (StatusCode::BAD_REQUEST, "invalid contract origin").into_response();
+                return error_response(StatusCode::BAD_REQUEST, "invalid contract origin");
             }
             // A legacy node-origin web link on this machine redirects to the
             // contract's own origin instead of serving the shell page.
@@ -829,7 +853,7 @@ async fn contract_origin_middleware(
 
     if let Some(expected) = state.expected_port {
         if authority.effective_port() != expected {
-            return (StatusCode::BAD_REQUEST, "contract origin port mismatch").into_response();
+            return error_response(StatusCode::BAD_REQUEST, "contract origin port mismatch");
         }
     }
 
@@ -838,7 +862,7 @@ async fn contract_origin_middleware(
         .get::<ConnectInfo<SocketAddr>>()
         .is_some_and(|ci| ci.0.ip().to_canonical().is_loopback());
     if !loopback || has_forwarding_header(req.headers()) {
-        return (StatusCode::FORBIDDEN, "contract origins are local-only").into_response();
+        return error_response(StatusCode::FORBIDDEN, "contract origins are local-only");
     }
 
     if let Some(uri_authority) = req.uri().authority() {
@@ -851,17 +875,16 @@ async fn contract_origin_middleware(
             .scheme_str()
             .is_none_or(|scheme| scheme.eq_ignore_ascii_case("http"));
         if !matches || !scheme_ok {
-            return (
+            return error_response(
                 StatusCode::BAD_REQUEST,
                 "request target authority does not match Host",
-            )
-                .into_response();
+            );
         }
     }
 
     let path = req.uri().path().to_string();
     if let Err(reason) = validate_request_path(&path) {
-        return (StatusCode::BAD_REQUEST, reason).into_response();
+        return error_response(StatusCode::BAD_REQUEST, reason);
     }
 
     let contract = authority.contract;
@@ -920,10 +943,10 @@ async fn contract_origin_middleware(
                 // document navigation may follow the redirect; resource loads
                 // (scripts, images, fetches, frames) are denied, never redirected.
                 if !(is_document_navigation(req.headers()) && req.method() == Method::GET) {
-                    return (StatusCode::NOT_FOUND, "Not found").into_response();
+                    return error_response(StatusCode::NOT_FOUND, "Not found");
                 }
                 let Ok(target) = ContractInstanceId::from_base58(seg) else {
-                    return (StatusCode::NOT_FOUND, "Not found").into_response();
+                    return error_response(StatusCode::NOT_FOUND, "Not found");
                 };
                 let Ok(canonical) = crate::server::client_api::build_canonical_shell_url(
                     seg,
@@ -931,7 +954,7 @@ async fn contract_origin_middleware(
                     tail,
                     req.uri().query(),
                 ) else {
-                    return (StatusCode::NOT_FOUND, "Not found").into_response();
+                    return error_response(StatusCode::NOT_FOUND, "Not found");
                 };
                 let prefix = format!("/v1/contract/web/{seg}/");
                 let rest = canonical.strip_prefix(&prefix).unwrap_or_default();
@@ -964,7 +987,7 @@ async fn contract_origin_middleware(
         clean
     } else {
         if path.starts_with("/v1/") || path.starts_with("/v2/") {
-            return (StatusCode::NOT_FOUND, "Not found").into_response();
+            return error_response(StatusCode::NOT_FOUND, "Not found");
         }
         path
     };
@@ -977,11 +1000,11 @@ async fn contract_origin_middleware(
     let mut parts = req.uri().clone().into_parts();
     parts.path_and_query = match rewritten.parse() {
         Ok(pq) => Some(pq),
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid request path"),
     };
     match axum::http::Uri::from_parts(parts) {
         Ok(uri) => *req.uri_mut() = uri,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid request path"),
     }
     req.extensions_mut()
         .insert(ContractOriginRequest { contract });
@@ -991,6 +1014,7 @@ async fn contract_origin_middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::contract_security::{BundleDigest, Manifest, ParsedManifest};
     use std::time::Duration;
 
     fn id() -> ContractInstanceId {
@@ -1762,11 +1786,28 @@ mod tests {
 
     const NODE_ORIGIN: &str = "http://127.0.0.1:7509";
 
+    fn test_revision() -> BundleDigest {
+        BundleDigest::new([9u8; 32])
+    }
+
+    fn revision_registry(contracts: &[ContractInstanceId]) -> Arc<RevisionRegistry> {
+        let registry = Arc::new(RevisionRegistry::new());
+        for contract in contracts {
+            registry.record(
+                *contract,
+                test_revision(),
+                ParsedManifest::Valid(Manifest::public_only()),
+            );
+        }
+        registry
+    }
+
     fn reset_request(
         host: &str,
         body: &str,
         origin: Option<&str>,
         store: Option<Arc<ResetTokenStore>>,
+        registry: Option<Arc<RevisionRegistry>>,
     ) -> axum::http::Request<axum::body::Body> {
         let mut builder = axum::http::Request::builder()
             .method(Method::POST)
@@ -1786,6 +1827,9 @@ mod tests {
         if let Some(store) = store {
             req.extensions_mut().insert(store);
         }
+        if let Some(registry) = registry {
+            req.extensions_mut().insert(registry);
+        }
         req
     }
 
@@ -1803,10 +1847,24 @@ mod tests {
             }
         }));
         let store = Arc::new(ResetTokenStore::new());
-        let token = store.mint(&contract, NODE_ORIGIN, Instant::now()).unwrap();
+        let registry = revision_registry(&[contract]);
+        let token = store
+            .mint_with_revision(
+                &contract,
+                NODE_ORIGIN,
+                Some(test_revision()),
+                Instant::now(),
+            )
+            .unwrap();
         let body = format!("token={}", token.expose());
 
-        let req = reset_request(&host, &body, Some(NODE_ORIGIN), Some(store.clone()));
+        let req = reset_request(
+            &host,
+            &body,
+            Some(NODE_ORIGIN),
+            Some(store.clone()),
+            Some(registry.clone()),
+        );
         let (status, headers, page) = status_headers_and_body(&app, req).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
@@ -1860,7 +1918,7 @@ mod tests {
         );
 
         // Replay of the consumed token is gone and clears nothing.
-        let replay = reset_request(&host, &body, Some(NODE_ORIGIN), Some(store));
+        let replay = reset_request(&host, &body, Some(NODE_ORIGIN), Some(store), Some(registry));
         let (status, headers, page) = status_headers_and_body(&app, replay).await;
         assert_eq!(status, StatusCode::GONE);
         assert!(headers.get("clear-site-data").is_none());
@@ -1877,27 +1935,115 @@ mod tests {
         let other_host = format!("{}:7509", contract_origin_host(&other));
         let app = wrap_router(axum::Router::new().fallback(echo_rewritten));
         let store = Arc::new(ResetTokenStore::new());
-        let token = store.mint(&contract, NODE_ORIGIN, Instant::now()).unwrap();
+        let registry = revision_registry(&[contract, other]);
+        let token = store
+            .mint_with_revision(
+                &contract,
+                NODE_ORIGIN,
+                Some(test_revision()),
+                Instant::now(),
+            )
+            .unwrap();
         let body = format!("token={}", token.expose());
 
         // Missing Origin is refused.
-        let req = reset_request(&host, &body, None, Some(store.clone()));
+        let req = reset_request(
+            &host,
+            &body,
+            None,
+            Some(store.clone()),
+            Some(registry.clone()),
+        );
         assert_eq!(status_and_body(&app, req).await.0, StatusCode::FORBIDDEN);
 
         // Wrong Origin string (including another node port) is refused.
         for origin in ["http://127.0.0.1:9999", "http://localhost:7509", "null"] {
-            let req = reset_request(&host, &body, Some(origin), Some(store.clone()));
+            let req = reset_request(
+                &host,
+                &body,
+                Some(origin),
+                Some(store.clone()),
+                Some(registry.clone()),
+            );
             let (status, headers, _) = status_headers_and_body(&app, req).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "origin {origin}");
             assert!(headers.get("clear-site-data").is_none());
         }
 
         // Token bound to contract A is refused on contract B's host.
-        let req = reset_request(&other_host, &body, Some(NODE_ORIGIN), Some(store.clone()));
+        let req = reset_request(
+            &other_host,
+            &body,
+            Some(NODE_ORIGIN),
+            Some(store.clone()),
+            Some(registry.clone()),
+        );
         assert_eq!(status_and_body(&app, req).await.0, StatusCode::FORBIDDEN);
 
         // The valid binding still consumes once.
-        let req = reset_request(&host, &body, Some(NODE_ORIGIN), Some(store));
+        let req = reset_request(&host, &body, Some(NODE_ORIGIN), Some(store), Some(registry));
+        let (status, headers, _) = status_headers_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get("clear-site-data").is_some());
+    }
+
+    #[tokio::test]
+    async fn reset_route_requires_registry_and_matching_revision() {
+        let contract = id();
+        let host = format!("{}:7509", contract_origin_host(&contract));
+        let app = wrap_router(axum::Router::new().fallback(echo_rewritten));
+        let store = Arc::new(ResetTokenStore::new());
+        let matching = revision_registry(&[contract]);
+        let token = store
+            .mint_with_revision(
+                &contract,
+                NODE_ORIGIN,
+                Some(test_revision()),
+                Instant::now(),
+            )
+            .unwrap();
+        let body = format!("token={}", token.expose());
+
+        // Missing revision registry fails closed.
+        let req = reset_request(&host, &body, Some(NODE_ORIGIN), Some(store.clone()), None);
+        assert_eq!(
+            status_and_body(&app, req).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // Registry without the current digest fails closed.
+        let req = reset_request(
+            &host,
+            &body,
+            Some(NODE_ORIGIN),
+            Some(store.clone()),
+            Some(Arc::new(RevisionRegistry::new())),
+        );
+        assert_eq!(
+            status_and_body(&app, req).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // A changed bundle revision rejects the stale token without consuming it.
+        let changed = Arc::new(RevisionRegistry::new());
+        changed.record(
+            contract,
+            BundleDigest::new([8u8; 32]),
+            ParsedManifest::Valid(Manifest::public_only()),
+        );
+        let req = reset_request(
+            &host,
+            &body,
+            Some(NODE_ORIGIN),
+            Some(store.clone()),
+            Some(changed),
+        );
+        let (status, headers, _) = status_headers_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(headers.get("clear-site-data").is_none());
+
+        // The still-current revision can still consume the token once.
+        let req = reset_request(&host, &body, Some(NODE_ORIGIN), Some(store), Some(matching));
         let (status, headers, _) = status_headers_and_body(&app, req).await;
         assert_eq!(status, StatusCode::OK);
         assert!(headers.get("clear-site-data").is_some());
@@ -1909,6 +2055,7 @@ mod tests {
         let host = format!("{}:7509", contract_origin_host(&contract));
         let app = wrap_router(axum::Router::new().fallback(echo_rewritten));
         let store = Arc::new(ResetTokenStore::new());
+        let registry = revision_registry(&[contract]);
 
         // Only POST is allowed.
         let mut get = loopback_request(Method::GET, RESET_PATH, &host);
@@ -1925,12 +2072,20 @@ mod tests {
         );
 
         // Missing store extension is 503, not a bundle fallback.
-        let token = store.mint(&contract, NODE_ORIGIN, Instant::now()).unwrap();
+        let token = store
+            .mint_with_revision(
+                &contract,
+                NODE_ORIGIN,
+                Some(test_revision()),
+                Instant::now(),
+            )
+            .unwrap();
         let req = reset_request(
             &host,
             &format!("token={}", token.expose()),
             Some(NODE_ORIGIN),
             None,
+            Some(registry.clone()),
         );
         assert_eq!(
             status_and_body(&app, req).await.0,
@@ -1939,9 +2094,10 @@ mod tests {
 
         // Expired token is gone, never 200.
         let expired = store
-            .mint(
+            .mint_with_revision(
                 &contract,
                 NODE_ORIGIN,
+                Some(test_revision()),
                 Instant::now() - Duration::from_secs(61),
             )
             .unwrap();
@@ -1950,6 +2106,7 @@ mod tests {
             &format!("token={}", expired.expose()),
             Some(NODE_ORIGIN),
             Some(store.clone()),
+            Some(registry.clone()),
         );
         let (status, headers, _) = status_headers_and_body(&app, req).await;
         assert_eq!(status, StatusCode::GONE);
@@ -1957,9 +2114,108 @@ mod tests {
 
         // Bodies above the 2 KiB bound are rejected.
         let big = format!("token={}&pad={}", token.expose(), "a".repeat(2100));
-        let req = reset_request(&host, &big, Some(NODE_ORIGIN), Some(store));
+        let req = reset_request(&host, &big, Some(NODE_ORIGIN), Some(store), Some(registry));
         let (status, headers, _) = status_headers_and_body(&app, req).await;
         assert!(status.is_client_error());
         assert!(headers.get("clear-site-data").is_none());
+    }
+
+    #[tokio::test]
+    async fn middleware_error_responses_carry_baseline_security_headers() {
+        let contract = id();
+        let host = format!("{}:7509", contract_origin_host(&contract));
+        let app = wrap_router(axum::Router::new().fallback(echo_rewritten));
+        let assert_baseline = |headers: &HeaderMap| {
+            assert_eq!(
+                headers
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            assert_eq!(
+                headers
+                    .get(header::X_FRAME_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("DENY")
+            );
+            let csp = headers
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .unwrap();
+            assert!(csp.contains("default-src 'none'"));
+            assert!(csp.contains("frame-ancestors 'none'"));
+            assert!(csp.contains("base-uri 'none'"));
+            assert!(csp.contains("form-action 'none'"));
+            assert_eq!(
+                headers
+                    .get(header::REFERRER_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-referrer")
+            );
+            assert_eq!(
+                headers
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+        };
+
+        // 400 invalid contract host.
+        let (status, headers, _) = status_headers_and_body(
+            &app,
+            loopback_request(Method::GET, "/", "bad.localhost:7509"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_baseline(&headers);
+
+        // 403 non-loopback peer.
+        let mut req = loopback_request(Method::GET, "/", &host);
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 7], 50000))));
+        let (status, headers, _) = status_headers_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_baseline(&headers);
+
+        // 405 unsupported method.
+        let (status, headers, _) =
+            status_headers_and_body(&app, loopback_request(Method::POST, "/asset.js", &host)).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_baseline(&headers);
+
+        // 426 missing WebSocket upgrade.
+        let (status, headers, _) = status_headers_and_body(
+            &app,
+            loopback_request(Method::GET, "/v1/contract/command", &host),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
+        assert_baseline(&headers);
+
+        // 403 inert Fetch Metadata denial.
+        let mut req = loopback_request(Method::GET, "/page", &host);
+        req.headers_mut()
+            .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+        req.headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        let (status, headers, _) = status_headers_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_baseline(&headers);
+
+        // 429 rate limited.
+        let limited = wrap_router_with_limits(
+            axum::Router::new().fallback(echo_rewritten),
+            None,
+            LimiterConfig {
+                per_contract_burst: 0.0,
+                global_burst: 0.0,
+                ..LimiterConfig::default()
+            },
+        );
+        let (status, headers, _) =
+            status_headers_and_body(&limited, loopback_request(Method::GET, "/asset.js", &host))
+                .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_baseline(&headers);
     }
 }

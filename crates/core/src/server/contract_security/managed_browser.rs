@@ -36,6 +36,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use freenet_stdlib::prelude::ContractInstanceId;
+use serde::Serialize;
 
 use super::types::{BundleDigest, ProfileId, ValidatedOrigin};
 
@@ -52,14 +53,16 @@ pub enum ManagedMode {
 }
 
 /// UI-facing mode kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ManagedModeKind {
     Ordinary,
     Managed,
 }
 
 /// Whether the dedicated profile is removed when the launch is revoked/dropped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RetentionPolicy {
     DeleteOnDrop,
     Retain,
@@ -1526,7 +1529,7 @@ pub fn classify_download(mime: &str, approved_mimes: &[String]) -> ResourceDecis
 
 /// Honest confinement summary for UI. `limitation` states what managed mode
 /// does not prevent.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ConfinementSummary {
     pub network_namespace: bool,
     pub user_namespace: bool,
@@ -1608,6 +1611,49 @@ impl fmt::Display for ManagedRefusal {
 }
 
 impl std::error::Error for ManagedRefusal {}
+
+/// Node-level status view exposed to the node UI/API. It describes managed
+/// mode *availability*, never an active confined launch: managed mode is
+/// opt-in per launch, so `mode` stays `Ordinary` and no confinement is claimed
+/// unless a managed launch is actually running.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ManagedStatusView {
+    pub available: bool,
+    pub mode: ManagedModeKind,
+    pub reason: Option<String>,
+    pub confinement: ConfinementSummary,
+    pub profile_retention: RetentionPolicy,
+    /// Managed launches are refused when unavailable; no fallback is ever
+    /// offered to ordinary mode.
+    pub fallback_to_ordinary_allowed: bool,
+}
+
+/// Pure status construction from an already-evaluated probe so tests and the
+/// UI/API can share one honest shape without touching the host OS.
+pub fn managed_status_view_from_probe(
+    probe: SandboxStatus,
+    profile_retention: RetentionPolicy,
+) -> ManagedStatusView {
+    let limitation = match &probe.reason {
+        Some(reason) => format!(
+            "Managed browser mode is unavailable ({reason}). No managed browser is running and no OS-level network confinement is claimed."
+        ),
+        None => "Managed browser prerequisites are available, but no managed browser is active; managed mode is opt-in per launch. Ordinary/browser-only mode provides no OS-level network confinement.".to_string(),
+    };
+    ManagedStatusView {
+        available: probe.available,
+        mode: ManagedModeKind::Ordinary,
+        reason: probe.reason,
+        confinement: ConfinementSummary::unavailable(&limitation),
+        profile_retention,
+        fallback_to_ordinary_allowed: false,
+    }
+}
+
+/// System-level managed status view (`probe_availability()`).
+pub fn managed_status_view() -> ManagedStatusView {
+    managed_status_view_from_probe(probe_availability(), RetentionPolicy::DeleteOnDrop)
+}
 
 pub fn ordinary_security_status(availability: SandboxStatus) -> ManagedSecurityStatus {
     ManagedSecurityStatus {
@@ -2480,6 +2526,49 @@ mod tests {
         assert!(path.exists());
         drop(launch);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn status_view_serializes_honest_unavailable_and_available_shapes() {
+        for probe in [
+            SandboxStatus::unavailable("namespaces blocked <script>"),
+            SandboxStatus::available(),
+        ] {
+            let expected_available = probe.available;
+            let view = managed_status_view_from_probe(probe, RetentionPolicy::DeleteOnDrop);
+            assert_eq!(view.available, expected_available);
+            assert_eq!(view.mode, ManagedModeKind::Ordinary);
+            assert!(!view.fallback_to_ordinary_allowed);
+            // Node-level view never claims a confined launch is active.
+            assert!(!view.confinement.network_namespace);
+            assert!(!view.confinement.user_namespace);
+            assert!(!view.confinement.loopback_proxy_only);
+            assert!(!view.confinement.browser_sandbox_enabled);
+            assert!(!view.confinement.remote_debugging_disabled);
+            assert!(!view.confinement.fresh_profile);
+            assert!(!view.confinement.ipc_authenticated);
+
+            let json = serde_json::to_value(&view).unwrap();
+            assert_eq!(json["available"], expected_available);
+            assert_eq!(json["mode"], "ordinary");
+            assert_eq!(json["profile_retention"], "delete_on_drop");
+            assert_eq!(json["fallback_to_ordinary_allowed"], false);
+            assert_eq!(json["confinement"]["network_namespace"], false);
+            assert_eq!(json["confinement"]["ipc_authenticated"], false);
+            assert_eq!(json["reason"].is_string(), !expected_available);
+            assert!(
+                json["confinement"]["limitation"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no OS-level network confinement")
+            );
+        }
+        let retain =
+            managed_status_view_from_probe(SandboxStatus::available(), RetentionPolicy::Retain);
+        assert_eq!(
+            serde_json::to_value(retain).unwrap()["profile_retention"],
+            "retain"
+        );
     }
 
     fn walk_files(root: &Path) -> Vec<PathBuf> {

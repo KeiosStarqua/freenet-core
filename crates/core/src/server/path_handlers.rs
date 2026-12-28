@@ -2662,8 +2662,10 @@ async fn unpack_if_stale(
     let revision_registry = cache.revision_registry.clone();
     crate::config::GlobalExecutor::spawn(async move {
         let _guard = _guard;
-        // Drop any previous revision before the directory is rewritten so a
-        // concurrent serve cannot bind to a stale digest.
+        // Remember the old digest before dropping the entry so the revision
+        // callback still observes a real update/rollback, then hide the stale
+        // entry while the directory is rewritten so no serve can bind to it.
+        let previous_digest = revision_registry.current_digest(&instance_id);
         revision_registry.remove(&instance_id);
         // Queue for a node-wide unpack slot, held until the unpack finishes.
         // Acquired inside the detached task so that dropping the caller cannot
@@ -2779,7 +2781,7 @@ async fn unpack_if_stale(
         .await;
         match revision {
             Ok(Ok((digest, manifest))) => {
-                revision_registry.record(instance_id, digest, manifest);
+                revision_registry.record_transition(instance_id, digest, manifest, previous_digest);
             }
             Ok(Err(err)) => {
                 tracing::warn!(
