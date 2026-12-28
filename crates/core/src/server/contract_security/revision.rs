@@ -30,7 +30,7 @@ pub struct RevisionSnapshot {
     pub manifest: ParsedManifest,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct RevisionRecord {
     digest: BundleDigest,
     manifest: ParsedManifest,
