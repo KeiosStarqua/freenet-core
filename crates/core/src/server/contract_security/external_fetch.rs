@@ -1366,7 +1366,22 @@ fn map_pre_auth_denial(denial: Denial) -> FetchError {
         DenialReason::Revoked | DenialReason::EpochMismatch | DenialReason::Closed => {
             FetchError::Revoked
         }
-        _ => FetchError::PermissionDenied,
+        DenialReason::Unauthenticated
+        | DenialReason::NotReady
+        | DenialReason::Expired
+        | DenialReason::IdleTimeout
+        | DenialReason::RevisionMismatch
+        | DenialReason::OriginMismatch
+        | DenialReason::TicketInvalid
+        | DenialReason::TicketExpired
+        | DenialReason::TicketReplayed
+        | DenialReason::AudienceMismatch
+        | DenialReason::PermissionDenied
+        | DenialReason::UnsupportedOperation
+        | DenialReason::MalformedRequest
+        | DenialReason::RateLimited
+        | DenialReason::StorageUnavailable
+        | DenialReason::Capacity => FetchError::PermissionDenied,
     }
 }
 

@@ -1291,14 +1291,16 @@ fn terminate_child(child: &mut Child, process_group: bool) -> bool {
                 Err(_) => break,
             }
         }
+        // SAFETY: kill(2) with a negative pid targets the process group we
+        // created with process_group(0); the child is already reaped below.
         unsafe {
             libc::kill(-pid, libc::SIGKILL);
         }
-        let _ = child.wait();
+        drop(child.wait());
         return matches!(child.try_wait(), Ok(Some(_)));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child.kill());
+    drop(child.wait());
     matches!(child.try_wait(), Ok(Some(_)))
 }
 
@@ -1621,6 +1623,7 @@ pub fn ordinary_security_status(availability: SandboxStatus) -> ManagedSecurityS
 }
 
 /// Launch in the requested mode, refusing explicitly instead of falling back.
+#[allow(clippy::result_large_err)]
 pub fn launch_or_refuse(
     mode: &ManagedMode,
     request: LaunchRequest,
@@ -1781,12 +1784,11 @@ mod tests {
                     use std::os::unix::process::CommandExt;
                     cmd.process_group(0);
                 }
-                return cmd
-                    .stdin(Stdio::null())
+                cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()
-                    .map_err(|e| LaunchError::SpawnFailed(e.to_string()));
+                    .map_err(|e| LaunchError::SpawnFailed(e.to_string()))
             }
             #[cfg(not(unix))]
             {
@@ -1811,7 +1813,8 @@ mod tests {
 
     #[test]
     fn availability_requires_each_prerequisite_fail_closed() {
-        let cases: Vec<(Box<dyn Fn(&mut ProbeInputs)>, &str)> = vec![
+        type ProbeMutator = Box<dyn Fn(&mut ProbeInputs)>;
+        let cases: Vec<(ProbeMutator, &str)> = vec![
             (Box::new(|i| i.userns_max = Some(0)), "user namespaces"),
             (
                 Box::new(|i| i.unprivileged_userns_clone = Some(false)),
@@ -2216,7 +2219,9 @@ mod tests {
                 assert_eq!(nav.target_origin, "https://example.com:443");
                 assert!(nav.requires_user_confirmation);
             }
-            other => panic!("expected trusted confirmation, got {other:?}"),
+            other @ (NavigationDecision::AllowSameOrigin | NavigationDecision::Deny { .. }) => {
+                panic!("expected trusted confirmation, got {other:?}")
+            }
         }
 
         let secret = "https://example.com/steal?q=1#access_token=TOPSECRET";
@@ -2228,7 +2233,9 @@ mod tests {
                 assert!(!rendered.contains("/steal"));
                 assert_eq!(nav.target_origin, "https://example.com:443");
             }
-            other => panic!("expected trusted confirmation, got {other:?}"),
+            other @ (NavigationDecision::AllowSameOrigin | NavigationDecision::Deny { .. }) => {
+                panic!("expected trusted confirmation, got {other:?}")
+            }
         }
     }
 
@@ -2310,7 +2317,13 @@ mod tests {
                 assert!(!status.available);
                 assert!(status.reason.unwrap().contains("namespaces blocked"));
             }
-            other => panic!("expected unavailable, got {other:?}"),
+            other @ (LaunchError::InvalidRequest(_)
+            | LaunchError::Network(_)
+            | LaunchError::Profile(_)
+            | LaunchError::DangerousBrowserArg(_)
+            | LaunchError::UnsupportedBrowserArg(_)
+            | LaunchError::NamespaceSetupFailed(_)
+            | LaunchError::SpawnFailed(_)) => panic!("expected unavailable, got {other:?}"),
         }
         assert_eq!(runtime.spawn_calls.load(Ordering::SeqCst), 0);
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);

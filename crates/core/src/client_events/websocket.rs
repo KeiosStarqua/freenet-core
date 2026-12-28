@@ -1266,6 +1266,15 @@ pub(crate) fn decide_user_token(
     }
 }
 
+type StrictOriginExtensions = (
+    Option<Extension<Arc<crate::server::contract_security::SecurityCore>>>,
+    Option<Extension<Arc<crate::server::contract_security::revision::RevisionRegistry>>>,
+);
+type HostedAdmissionExtensions = (
+    Option<Extension<crate::server::client_api::hosted_admission::HostedAdmission>>,
+    Option<Extension<crate::server::client_api::hosted_admission::ClientSource>>,
+);
+
 /// Where the connection's auth token came from. Set by [`connection_info`].
 #[derive(Clone, Debug)]
 pub(crate) struct UpgradeTokenSource {
@@ -1741,18 +1750,8 @@ async fn websocket_commands(
     // Strict contract-origin security state (RFC §4-5) and hosted-admission
     // extras are grouped into tuples to stay within axum's 16-extractor
     // handler arity.
-    strict_ext: (
-        Option<Extension<Arc<crate::server::contract_security::SecurityCore>>>,
-        Option<Extension<Arc<crate::server::contract_security::revision::RevisionRegistry>>>,
-    ),
-    hosted_ext: (
-        // Hosted active-user cap (#5773). OPTIONAL: installed only on a hosted
-        // node with the cap on, so absence admits every connection.
-        Option<Extension<crate::server::client_api::hosted_admission::HostedAdmission>>,
-        // The client's address for the admission's per-source limit, resolved
-        // in `connection_info`. OPTIONAL like the admission itself.
-        Option<Extension<crate::server::client_api::hosted_admission::ClientSource>>,
-    ),
+    strict_ext: StrictOriginExtensions,
+    hosted_ext: HostedAdmissionExtensions,
     headers: axum::http::HeaderMap,
 ) -> Response {
     let (security, revisions) = strict_ext;
@@ -2356,7 +2355,7 @@ async fn websocket_interface(
                 )
                 .await;
                 if let Some(code) = code {
-                    let _ = send_ws_close(
+                    let _close_result = send_ws_close(
                         &mut server_sink,
                         Some(CloseFrame {
                             code,
@@ -2376,7 +2375,7 @@ async fn websocket_interface(
                     api_version,
                 )
                 .await;
-                let _ = send_ws_close(
+                let _close_result = send_ws_close(
                     &mut server_sink,
                     Some(CloseFrame {
                         code: 1008,
@@ -2409,7 +2408,7 @@ async fn websocket_interface(
                     api_version,
                 )
                 .await;
-                let _ = send_ws_close(
+                let _close_result = send_ws_close(
                     &mut server_sink,
                     Some(CloseFrame {
                         code: 1008,
@@ -11636,7 +11635,11 @@ mod tests {
                 match frame.expect("ws frame") {
                     TMessage::Close(Some(cf)) => return Some(u16::from(cf.code)),
                     TMessage::Close(None) => return None,
-                    _ => continue,
+                    TMessage::Text(_)
+                    | TMessage::Binary(_)
+                    | TMessage::Ping(_)
+                    | TMessage::Pong(_)
+                    | TMessage::Frame(_) => continue,
                 }
             }
             None

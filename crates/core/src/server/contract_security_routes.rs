@@ -737,7 +737,7 @@ async fn permission_revoke(
         return html_refuse(StatusCode::SERVICE_UNAVAILABLE, "node is not ready");
     };
     let profile = local_profile_id();
-    let summary = if fields.get("all").is_some() {
+    let summary = if fields.contains_key("all") {
         let report = security.revoke_profile(&profile);
         format!(
             "Revocation applied to all remembered apps. Active sessions invalidated: {}. \
