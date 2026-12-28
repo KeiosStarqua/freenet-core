@@ -28,6 +28,8 @@ mod types;
 // add files without touching other modules; wired into the node in server.rs).
 pub mod external_fetch;
 pub mod managed_browser;
+pub mod persistence;
+pub mod reset;
 pub mod revision;
 
 #[cfg(test)]

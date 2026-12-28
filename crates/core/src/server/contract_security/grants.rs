@@ -5,10 +5,12 @@
 //! Revocation increments the app's epoch and removes matching records.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dashmap::DashMap;
 use freenet_stdlib::prelude::ContractInstanceId;
+use parking_lot::{Mutex, RwLock};
 use tokio::time::Instant;
 
 use super::manifest::{Manifest, effective_scopes};
@@ -163,14 +165,21 @@ pub struct ProfileGrantRevocation {
 
 type EpochKey = (ProfileId, ContractInstanceId);
 
-/// In-memory bounded grant store with per-app epoch counters.
+/// Bounded grant store with per-app epoch counters.
+///
+/// Without a persistence path the store is in-memory only. Once a path is set
+/// (via [`GrantStore::set_persistence_path`]), mutations try to persist the
+/// durable grant records and epoch counters atomically; a failed save marks
+/// the store unavailable so all further lookups and mutations fail closed.
 pub struct GrantStore {
-    records: DashMap<GrantKey, GrantRecord>,
-    epochs: DashMap<EpochKey, u64>,
-    session_grants: DashMap<SessionId, ScopeSet>,
-    max_entries: usize,
-    max_session_entries: usize,
-    available: AtomicBool,
+    pub(super) records: DashMap<GrantKey, GrantRecord>,
+    pub(super) epochs: DashMap<EpochKey, u64>,
+    pub(super) session_grants: DashMap<SessionId, ScopeSet>,
+    pub(super) max_entries: usize,
+    pub(super) max_session_entries: usize,
+    pub(super) available: AtomicBool,
+    pub(super) persistence_path: RwLock<Option<PathBuf>>,
+    pub(super) save_lock: Mutex<()>,
 }
 
 impl Default for GrantStore {
@@ -192,6 +201,8 @@ impl GrantStore {
             max_entries,
             max_session_entries: MAX_SESSION_GRANTS,
             available: AtomicBool::new(true),
+            persistence_path: RwLock::new(None),
+            save_lock: Mutex::new(()),
         }
     }
 
@@ -236,6 +247,7 @@ impl GrantStore {
             return Err(GrantError::Full);
         }
         self.records.insert(key, stored.clone());
+        self.persist_best_effort();
         Ok(stored)
     }
 
@@ -455,6 +467,9 @@ impl GrantStore {
         for key in &keys {
             self.records.remove(key);
         }
+        if !keys.is_empty() {
+            self.persist_best_effort();
+        }
         keys
     }
 
@@ -491,6 +506,12 @@ impl GrantStore {
 
     /// Increment and return the grant epoch for `(profile, contract)`.
     pub fn bump_epoch(&self, profile: &ProfileId, contract: &ContractInstanceId) -> u64 {
+        let epoch = self.bump_epoch_unpersisted(profile, contract);
+        self.persist_best_effort();
+        epoch
+    }
+
+    fn bump_epoch_unpersisted(&self, profile: &ProfileId, contract: &ContractInstanceId) -> u64 {
         let key = (profile.clone(), *contract);
         let mut entry = self.epochs.entry(key).or_insert(0);
         *entry += 1;
@@ -512,7 +533,8 @@ impl GrantStore {
         for key in &keys {
             self.records.remove(key);
         }
-        let epoch = self.bump_epoch(profile, contract);
+        let epoch = self.bump_epoch_unpersisted(profile, contract);
+        self.persist_best_effort();
         GrantRevocation {
             profile: profile.clone(),
             contract: *contract,
@@ -547,7 +569,8 @@ impl GrantStore {
         for key in &keys {
             self.records.remove(key);
         }
-        let epoch = self.bump_epoch(profile, contract);
+        let epoch = self.bump_epoch_unpersisted(profile, contract);
+        self.persist_best_effort();
         GrantRevocation {
             profile: profile.clone(),
             contract: *contract,
@@ -581,9 +604,10 @@ impl GrantStore {
         let mut contract_epochs = Vec::with_capacity(contract_bytes.len());
         for bytes in contract_bytes {
             let contract = ContractInstanceId::new(bytes);
-            let epoch = self.bump_epoch(profile, &contract);
+            let epoch = self.bump_epoch_unpersisted(profile, &contract);
             contract_epochs.push((contract, epoch));
         }
+        self.persist_best_effort();
         ProfileGrantRevocation {
             profile: profile.clone(),
             contract_epochs,

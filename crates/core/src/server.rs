@@ -859,8 +859,23 @@ async fn serve_client_api_in_impl(
     // Contract-origin security state shared by the HTTP routes (ticket issuance,
     // Permission Center), the WebSocket auth/authorization path and the
     // revision registry that the webapp cache records into.
-    let security_core = Arc::new(contract_security::SecurityCore::new());
+    let grants_path = config.secrets_dir.join("contract_origin_grants.json");
+    let mut security = contract_security::SecurityCore::new();
+    security.grants = contract_security::GrantStore::load_or_default(&grants_path);
+    let security_core = Arc::new(security);
     let revision_registry = gw.revision_registry();
+    contract_security::revision::wire_revision_revocation(
+        &revision_registry,
+        security_core.clone(),
+    );
+    let reset_tokens = Arc::new(contract_security::reset::ResetTokenStore::new());
+    // External fetch broker stays disabled by default with an empty registry;
+    // enabling endpoints requires an explicit operator configuration.
+    let external_fetch_broker =
+        Arc::new(contract_security::external_fetch::ExternalFetchBroker::new(
+            contract_security::external_fetch::EndpointRegistry::new(),
+            false,
+        ));
 
     let mut allowed_hosts = AllowedHosts::new(build_allowed_hosts(
         config.address,
@@ -954,7 +969,8 @@ async fn serve_client_api_in_impl(
         .layer(Extension(activity_secrets_dir))
         .layer(Extension(allowed_hosts))
         .layer(Extension(security_core))
-        .layer(Extension(revision_registry));
+        .layer(Extension(revision_registry))
+        .layer(Extension(external_fetch_broker));
     // Active-user cap (#5773): installed only on a hosted node with the cap
     // on. Absent, the shell is always served and every connection admitted,
     // which is the single-user node's behaviour.
@@ -1005,6 +1021,9 @@ async fn serve_client_api_in_impl(
     } else {
         contract_origins::wrap_router_with_expected_port(router, contract_origin_port)
     };
+    // Must sit OUTSIDE the contract-origin wrapper so the middleware can see
+    // the single-use reset authorization store on `/__freenet/reset`.
+    let router = router.layer(Extension(reset_tokens));
     let router = apply_outer_layers(router, !config.address.is_loopback(), allowed_source_cidrs);
 
     serve_dual_stack(ws_socket, router, pre_bound, &mut server_aborts).await?;

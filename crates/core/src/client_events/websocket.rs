@@ -1269,6 +1269,7 @@ pub(crate) fn decide_user_token(
 type StrictOriginExtensions = (
     Option<Extension<Arc<crate::server::contract_security::SecurityCore>>>,
     Option<Extension<Arc<crate::server::contract_security::revision::RevisionRegistry>>>,
+    Option<Extension<Arc<crate::server::contract_security::external_fetch::ExternalFetchBroker>>>,
 );
 type HostedAdmissionExtensions = (
     Option<Extension<crate::server::client_api::hosted_admission::HostedAdmission>>,
@@ -1754,8 +1755,9 @@ async fn websocket_commands(
     hosted_ext: HostedAdmissionExtensions,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let (security, revisions) = strict_ext;
+    let (security, revisions, external_fetch_broker) = strict_ext;
     let (hosted_admission, client_source) = hosted_ext;
+    let browser_broker = external_fetch_broker.map(|Extension(broker)| broker);
     let app_grants = app_grants.map(|Extension(g)| g);
     let contract_origin = token_source
         .as_ref()
@@ -2033,6 +2035,7 @@ async fn websocket_commands(
             api_version,
             ws,
             strict_origin,
+            browser_broker,
         )
         .await
         {
@@ -2154,6 +2157,9 @@ async fn websocket_interface(
     api_version: ApiVersion,
     ws: WebSocket,
     strict_origin: Option<StrictOriginRuntime>,
+    browser_broker: Option<
+        Arc<crate::server::contract_security::external_fetch::ExternalFetchBroker>,
+    >,
 ) -> anyhow::Result<()> {
     let (mut response_rx, client_id, evicted) =
         new_client_connection(&request_sender, auth_token.clone()).await?;
@@ -2186,6 +2192,7 @@ async fn websocket_interface(
         blocked_node_queries_logged: false,
         browser_session: None,
         browser_security: None,
+        browser_broker: None,
         browser_app: None,
         browser_close_code: None,
     };
@@ -2422,6 +2429,7 @@ async fn websocket_interface(
         pending.release();
         conn_state.browser_session = Some(session.id());
         conn_state.browser_security = Some(security.clone());
+        conn_state.browser_broker = browser_broker;
         conn_state.browser_app = Some(*expected_principal.app());
         strict_session_guard = Some(BrowserSessionGuard::new(security.clone(), session.id()));
 
@@ -3156,6 +3164,10 @@ struct ConnectionState {
     /// Security core handle for strict contract-origin connections. `None` for
     /// legacy/non-strict and native connections.
     browser_security: Option<Arc<crate::server::contract_security::SecurityCore>>,
+    /// Optional external fetch broker bound only after a strict session reaches
+    /// Ready. Never consulted for non-strict/native/unauthenticated connections.
+    browser_broker:
+        Option<Arc<crate::server::contract_security::external_fetch::ExternalFetchBroker>>,
     /// Contract app bound to the strict browser session, forwarded as
     /// `origin_contract` after authentication.
     browser_app: Option<ContractInstanceId>,
@@ -3344,6 +3356,130 @@ fn is_session_invalid_reason(reason: &crate::server::contract_security::DenialRe
     )
 }
 
+/// Upper bound for a serialized `external.response` envelope: the broker
+/// already bounds decoded data at `MAX_DECODED_BYTES`, and the envelope adds
+/// only the fixed key names plus the bounded endpoint id.
+const EXTERNAL_RESPONSE_MAX_BYTES: usize =
+    crate::server::contract_security::external_fetch::MAX_DECODED_BYTES + 4096;
+
+fn external_fetch_error_frame(category: &'static str) -> Message {
+    Message::Text(
+        serde_json::json!({
+            "type": "external.error",
+            "error": category,
+        })
+        .to_string()
+        .into(),
+    )
+}
+
+/// Map broker failures to generic categories; never expose remote bodies,
+/// headers, tokens or endpoint details.
+fn external_fetch_error_category(
+    err: crate::server::contract_security::external_fetch::FetchError,
+) -> &'static str {
+    use crate::server::contract_security::external_fetch::FetchError;
+    match err {
+        FetchError::Disabled => "unavailable",
+        FetchError::PermissionDenied | FetchError::Revoked => "permission_denied",
+        FetchError::RateLimited | FetchError::Busy => "rate_limited",
+        FetchError::Timeout => "timeout",
+        FetchError::InvalidRequest
+        | FetchError::InvalidEndpoint
+        | FetchError::UnknownEndpoint
+        | FetchError::InvalidParam => "invalid_request",
+        FetchError::DnsPolicy
+        | FetchError::Connect
+        | FetchError::Redirect
+        | FetchError::UpstreamStatus(_)
+        | FetchError::ContentType
+        | FetchError::TooLarge
+        | FetchError::UnsupportedEncoding
+        | FetchError::Decompression
+        | FetchError::InvalidJson
+        | FetchError::JsonDepth
+        | FetchError::SchemaMismatch
+        | FetchError::Transport => "denied",
+    }
+}
+
+/// Handle a strict contract-origin `external.request` JSON text frame.
+async fn handle_external_fetch_text(
+    client_id: ClientId,
+    text: &str,
+    conn_state: &mut ConnectionState,
+) -> Result<Option<Message>, Option<anyhow::Error>> {
+    use crate::server::contract_security::external_fetch::{ExternalFetchRequest, FetchError};
+
+    let Some(security) = conn_state.browser_security.clone() else {
+        return Ok(Some(external_fetch_error_frame("denied")));
+    };
+    let Some(session_id) = conn_state.browser_session else {
+        conn_state.browser_close_code = Some(1008);
+        return Err(None);
+    };
+    // `tokio::time::Instant` matches the WebSocket connection state's clock
+    // (allowed by code-style.md for client_events/websocket.rs).
+    let now = tokio::time::Instant::now();
+    match security.sessions.heartbeat(session_id, now) {
+        Ok(()) => {}
+        Err(denial) if is_session_invalid_reason(denial.reason()) => {
+            conn_state.browser_close_code = Some(1008);
+            return Err(None);
+        }
+        Err(_) => {
+            return Ok(Some(external_fetch_error_frame("permission_denied")));
+        }
+    }
+    let request = match ExternalFetchRequest::parse_json(text) {
+        Ok(request) => request,
+        Err(_) => return Ok(Some(external_fetch_error_frame("invalid_request"))),
+    };
+    if security.limiter.check_command(session_id, now).is_err() {
+        tracing::debug!(%client_id, "Rejected external fetch: command rate limit exceeded");
+        return Ok(Some(external_fetch_error_frame("rate_limited")));
+    }
+    let Some(broker) = conn_state.browser_broker.as_ref() else {
+        return Ok(Some(external_fetch_error_frame("unavailable")));
+    };
+    match broker
+        .authorize_and_fetch(&security, session_id, &request, now)
+        .await
+    {
+        Ok(response) => {
+            let after = tokio::time::Instant::now();
+            if security.sessions.heartbeat(session_id, after).is_err() {
+                conn_state.browser_close_code = Some(1008);
+                return Err(None);
+            }
+            let serialized = serde_json::json!({
+                "type": "external.response",
+                "endpoint": response.endpoint.as_str(),
+                "data": response.data,
+            })
+            .to_string();
+            if serialized.len() > EXTERNAL_RESPONSE_MAX_BYTES {
+                return Ok(Some(external_fetch_error_frame("denied")));
+            }
+            Ok(Some(Message::Text(serialized.into())))
+        }
+        Err(FetchError::Revoked) => {
+            if security
+                .sessions
+                .heartbeat(session_id, tokio::time::Instant::now())
+                .is_err()
+            {
+                conn_state.browser_close_code = Some(1008);
+                return Err(None);
+            }
+            Ok(Some(external_fetch_error_frame("permission_denied")))
+        }
+        Err(err) => Ok(Some(external_fetch_error_frame(
+            external_fetch_error_category(err),
+        ))),
+    }
+}
+
 async fn close_browser_session_invalid<S, E>(tx: &mut S)
 where
     S: futures::Sink<Message, Error = E> + Unpin,
@@ -3495,6 +3631,18 @@ async fn process_client_request(
     rate_limiter: &mut DelegateRateLimiter,
     conn_state: &mut ConnectionState,
 ) -> Result<Option<Message>, Option<anyhow::Error>> {
+    // RFC §9: a strict authenticated session routes JSON text frames to the
+    // external fetch broker before legacy ClientRequest decoding. Fail closed
+    // for any frame starting with `{` on a strict connection: never fall back
+    // to legacy decoding when the external request is malformed.
+    if conn_state.browser_security.is_some()
+        && let Ok(Message::Text(text)) = &msg
+    {
+        let trimmed = text.as_str().trim();
+        if trimmed.starts_with('{') {
+            return handle_external_fetch_text(client_id, trimmed, conn_state).await;
+        }
+    }
     let raw_msg = match msg {
         Ok(Message::Binary(data)) => data.to_vec(),
         Ok(Message::Text(data)) => data.as_bytes().to_vec(),
@@ -5308,6 +5456,7 @@ mod tests {
                         ApiVersion::V1,
                         socket,
                         None,
+                        None,
                     )
                     .await,
                 );
@@ -6291,6 +6440,7 @@ mod tests {
                         ApiVersion::V1,
                         socket,
                         None,
+                        None,
                     )
                     .await,
                 );
@@ -6353,6 +6503,7 @@ mod tests {
             blocked_node_queries_logged: false,
             browser_session: None,
             browser_security: None,
+            browser_broker: None,
             browser_app: None,
             browser_close_code: None,
         }
@@ -8926,6 +9077,7 @@ mod tests {
                                     ApiVersion::V1,
                                     socket,
                                     strict_origin,
+                                    None,
                                 )
                                 .await,
                             );
@@ -10417,6 +10569,7 @@ mod tests {
                             ApiVersion::V1,
                             socket,
                             None,
+                            None,
                         )
                         .await,
                     );
@@ -11567,10 +11720,14 @@ mod tests {
 
     // ---- Strict contract-origin WebSocket auth and authorization (RFC §4-5) ----
 
+    use crate::server::contract_security::external_fetch::{
+        ExternalFetchBroker, FetchError, HostResolver, test_registry,
+    };
     use crate::server::contract_security::{
         BundleDigest, COMMAND_BURST, Principal, Scope, ScopeGrant, ScopeSet, SecurityCore,
         SessionId, TICKET_TTL, TargetId, ValidatedOrigin, WS_TICKET_AUDIENCE,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use tokio_tungstenite::tungstenite::Message as TMessage;
 
     fn strict_principal(app: ContractInstanceId, security: &SecurityCore) -> Principal {
@@ -12108,6 +12265,213 @@ mod tests {
                 .is_none(),
             "non-strict mode must not require strict state"
         );
+    }
+
+    struct CountingResolver {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl HostResolver for CountingResolver {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<std::net::IpAddr>, FetchError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            Box::pin(async { Err(FetchError::DnsPolicy) })
+        }
+    }
+
+    fn enabled_broker(calls: Arc<AtomicUsize>) -> Arc<ExternalFetchBroker> {
+        Arc::new(ExternalFetchBroker::with_resolver(
+            test_registry(),
+            true,
+            Arc::new(CountingResolver { calls }),
+        ))
+    }
+
+    async fn process_strict_text(
+        conn: &mut ConnectionState,
+        app: ContractInstanceId,
+        text: &str,
+    ) -> (Option<Message>, mpsc::Receiver<ClientConnection>) {
+        let (tx, mut rx) = mpsc::channel::<ClientConnection>(8);
+        let out = process_client_request(
+            ClientId::next(),
+            Ok(Message::Text(text.to_owned().into())),
+            &tx,
+            None,
+            Some(app),
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut DelegateRateLimiter::new(),
+            conn,
+        )
+        .await
+        .expect("strict external request processing succeeds");
+        let leftover = rx.try_recv().ok();
+        assert!(leftover.is_none(), "unexpected dispatch: {leftover:?}");
+        (out, rx)
+    }
+
+    fn external_error_category(msg: &Message) -> String {
+        let Message::Text(text) = msg else {
+            panic!("expected Text external error frame, got {msg:?}");
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(text.as_str()).expect("external error JSON");
+        assert_eq!(value["type"], "external.error");
+        value["error"]
+            .as_str()
+            .expect("error category string")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn strict_external_fetch_disabled_broker_returns_unavailable() {
+        let security = Arc::new(SecurityCore::new());
+        let app = ContractInstanceId::new([7u8; 32]);
+        let principal = strict_principal(app, &security);
+        let (mut conn, _) =
+            strict_conn_with_session(&security, app, principal, read_scope(&app)).await;
+        conn.browser_broker = Some(Arc::new(ExternalFetchBroker::new(test_registry(), false)));
+        let request = r#"{"op":"external.get","endpoint":"weather.current","params":{"city":"Hanoi","days":2}}"#;
+        let (out, _rx) = process_strict_text(&mut conn, app, request).await;
+        let out = out.expect("disabled broker yields an error frame");
+        assert_eq!(external_error_category(&out), "unavailable");
+    }
+
+    #[tokio::test]
+    async fn strict_external_fetch_unknown_endpoint_and_denied_are_generic_and_offline() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let security = Arc::new(SecurityCore::new());
+        let app = ContractInstanceId::new([7u8; 32]);
+        let principal = strict_principal(app, &security);
+        let (mut conn, _) =
+            strict_conn_with_session(&security, app, principal, read_scope(&app)).await;
+        conn.browser_broker = Some(enabled_broker(calls.clone()));
+
+        let unknown = r#"{"op":"external.get","endpoint":"weather.unknown","params":{}}"#;
+        let (out, _rx) = process_strict_text(&mut conn, app, unknown).await;
+        let out = out.expect("unknown endpoint yields an error frame");
+        assert_eq!(external_error_category(&out), "invalid_request");
+
+        // Known endpoint without the external grant: permission denied before DNS.
+        let denied = r#"{"op":"external.get","endpoint":"weather.current","params":{"city":"Hanoi","days":2}}"#;
+        let (out, _rx) = process_strict_text(&mut conn, app, denied).await;
+        let out = out.expect("denied fetch yields an error frame");
+        assert_eq!(external_error_category(&out), "permission_denied");
+        assert_eq!(
+            calls.load(AtomicOrdering::SeqCst),
+            0,
+            "denied/unknown external fetch must not resolve or contact the network"
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_external_fetch_malformed_json_fails_closed_without_dispatch() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let security = Arc::new(SecurityCore::new());
+        let app = ContractInstanceId::new([7u8; 32]);
+        let principal = strict_principal(app, &security);
+        let (mut conn, _) =
+            strict_conn_with_session(&security, app, principal, read_scope(&app)).await;
+        conn.browser_broker = Some(enabled_broker(calls.clone()));
+
+        for malformed in [
+            r#"{"op":"external.get","endpoint":"weather.current""#,
+            r#"{"unexpected":"field"}"#,
+        ] {
+            let (out, _rx) = process_strict_text(&mut conn, app, malformed).await;
+            let out = out.expect("malformed JSON object yields an error frame");
+            assert_eq!(external_error_category(&out), "invalid_request");
+        }
+        assert_eq!(
+            calls.load(AtomicOrdering::SeqCst),
+            0,
+            "malformed external request must not contact the network"
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_external_fetch_before_auth_is_rejected() {
+        let security = Arc::new(SecurityCore::new());
+        let app = ContractInstanceId::new([7u8; 32]);
+        let principal = strict_principal(app, &security);
+        let request = r#"{"op":"external.get","endpoint":"weather.current","params":{"city":"Hanoi","days":2}}"#;
+        // Before auth, the frame is parsed as the strict auth frame and rejected.
+        strict_reject_frame(&security, &principal, TMessage::Text(request.into()), 1002).await;
+    }
+
+    #[tokio::test]
+    async fn non_strict_json_text_is_not_intercepted_as_external_fetch() {
+        let (tx, mut rx) = mpsc::channel::<ClientConnection>(4);
+        let mut conn = test_conn_state(EncodingProtocol::Native);
+        let app = ContractInstanceId::new([5u8; 32]);
+        let token = AuthToken::generate();
+        let external = r#"{"op":"external.get","endpoint":"weather.current","params":{"city":"Hanoi","days":2}}"#;
+        let out = process_client_request(
+            ClientId::next(),
+            Ok(Message::Text(external.into())),
+            &tx,
+            Some(&token),
+            Some(app),
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut DelegateRateLimiter::new(),
+            &mut conn,
+        )
+        .await
+        .expect("non-strict text still decodes through the legacy path");
+        let out = out.expect("legacy decode failure yields a binary error frame");
+        assert!(
+            matches!(out, Message::Binary(_)),
+            "non-strict JSON text must not become an external.fetch Text response: {out:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "malformed legacy text must not dispatch"
+        );
+
+        let out = process_client_request(
+            ClientId::next(),
+            Ok(encoded_get_op()),
+            &tx,
+            Some(&token),
+            Some(app),
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut DelegateRateLimiter::new(),
+            &mut conn,
+        )
+        .await
+        .expect("non-strict binary op succeeds");
+        assert!(out.is_none());
+        match rx.try_recv().expect("non-strict binary op must dispatch") {
+            ClientConnection::Request {
+                auth_token,
+                origin_contract,
+                ..
+            } => {
+                assert_eq!(auth_token.as_ref(), Some(&token));
+                assert_eq!(origin_contract, Some(app));
+            }
+            other => panic!("unexpected ClientConnection: {other:?}"),
+        }
     }
 
     #[tokio::test]

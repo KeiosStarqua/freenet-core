@@ -6,12 +6,14 @@
 //! can bind a session or grant to the exact verified revision cheaply.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dashmap::DashMap;
 use freenet_stdlib::prelude::ContractInstanceId;
+use parking_lot::RwLock;
 
 use super::manifest::{MAX_MANIFEST_BYTES, ParsedManifest};
 use super::types::BundleDigest;
@@ -36,15 +38,45 @@ struct RevisionRecord {
     manifest: ParsedManifest,
 }
 
+/// Callback invoked once when a known contract transitions to a different
+/// bundle digest: `(contract, old_digest, new_digest)`.
+pub type RevisionChangeCallback =
+    Arc<dyn Fn(ContractInstanceId, BundleDigest, BundleDigest) + Send + Sync>;
+
 /// Thread-safe per-contract revision cache.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone)]
 pub struct RevisionRegistry {
     entries: Arc<DashMap<ContractInstanceId, RevisionRecord>>,
+    on_revision_change: Arc<RwLock<Option<RevisionChangeCallback>>>,
+}
+
+impl Default for RevisionRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for RevisionRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevisionRegistry")
+            .field("entries", &self.entries)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RevisionRegistry {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entries: Arc::new(DashMap::new()),
+            on_revision_change: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Install an optional observer invoked once whenever `record` observes an
+    /// existing contract whose digest changed (code, manifest or rollback).
+    /// First records and same-digest re-records never fire it.
+    pub fn set_on_revision_change(&self, callback: RevisionChangeCallback) {
+        *self.on_revision_change.write() = Some(callback);
     }
 
     pub fn record(
@@ -53,8 +85,16 @@ impl RevisionRegistry {
         digest: BundleDigest,
         manifest: ParsedManifest,
     ) {
-        self.entries
-            .insert(contract, RevisionRecord { digest, manifest });
+        let previous = self
+            .entries
+            .insert(contract, RevisionRecord { digest, manifest })
+            .map(|old| old.digest);
+        if let Some(old_digest) = previous.filter(|old| *old != digest) {
+            let callback = self.on_revision_change.read().clone();
+            if let Some(callback) = callback {
+                callback(contract, old_digest, digest);
+            }
+        }
     }
 
     pub fn current_digest(&self, contract: &ContractInstanceId) -> Option<BundleDigest> {
@@ -84,6 +124,40 @@ impl RevisionRegistry {
     pub fn remove(&self, contract: &ContractInstanceId) {
         self.entries.remove(contract);
     }
+}
+
+/// Wire revision changes to revoke every remembered grant for the local
+/// profile, which also bumps the app epoch and invalidates its sessions and
+/// tickets.
+///
+/// `server.rs` builds one shared `SecurityCore` and one shared
+/// `RevisionRegistry`; wire them before serving requests:
+///
+/// ```ignore
+/// let security_core = Arc::new(SecurityCore::new());
+/// let revisions = Arc::new(RevisionRegistry::new());
+/// contract_security::revision::wire_revision_revocation(&revisions, security_core.clone());
+/// ```
+///
+/// The callback is equivalent to:
+///
+/// ```ignore
+/// revisions.set_on_revision_change(Arc::new({
+///     let security = security_core.clone();
+///     move |contract, old, new| {
+///         if old != new {
+///             let _ = security.revoke_app(&local_profile_id(), &contract);
+///         }
+///     }
+/// }));
+/// ```
+pub fn wire_revision_revocation(registry: &RevisionRegistry, security: Arc<super::SecurityCore>) {
+    let profile = super::local_profile_id();
+    registry.set_on_revision_change(Arc::new(move |contract, old, new| {
+        if old != new {
+            let _ = security.revoke_app(&profile, &contract);
+        }
+    }));
 }
 
 /// Read the optional manifest file at the bundle root.
@@ -448,5 +522,146 @@ mod tests {
         registry.remove(&a);
         assert!(registry.current_digest(&a).is_none());
         assert_eq!(registry.snapshot().len(), 1);
+    }
+
+    fn callback_recorder() -> (
+        std::sync::Arc<std::sync::Mutex<Vec<(ContractInstanceId, BundleDigest, BundleDigest)>>>,
+        RevisionChangeCallback,
+    ) {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let callback: RevisionChangeCallback =
+            std::sync::Arc::new(move |contract, old_digest, new_digest| {
+                sink.lock()
+                    .unwrap()
+                    .push((contract, old_digest, new_digest));
+            });
+        (events, callback)
+    }
+
+    #[test]
+    fn revision_callback_ignores_first_record_and_same_digest() {
+        let registry = RevisionRegistry::new();
+        let (events, callback) = callback_recorder();
+        registry.set_on_revision_change(callback);
+        let contract = id(3);
+        let d1 = BundleDigest::new([1u8; 32]);
+
+        registry.record(contract, d1, ParsedManifest::Absent);
+        assert!(events.lock().unwrap().is_empty());
+
+        registry.record(contract, d1, ParsedManifest::Absent);
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn revision_callback_fires_on_code_change_manifest_change_and_rollback() {
+        let registry = RevisionRegistry::new();
+        let (events, callback) = callback_recorder();
+        registry.set_on_revision_change(callback);
+        let contract = id(4);
+        let d1 = BundleDigest::new([1u8; 32]);
+        let d2 = BundleDigest::new([2u8; 32]);
+        let d3 = BundleDigest::new([3u8; 32]);
+
+        // First record: no event.
+        registry.record(contract, d1, ParsedManifest::Absent);
+        assert!(events.lock().unwrap().is_empty());
+
+        // Changed executable digest.
+        registry.record(contract, d2, ParsedManifest::Absent);
+        {
+            let events = events.lock().unwrap();
+            assert_eq!(*events, vec![(contract, d1, d2)]);
+        }
+
+        // Manifest-only change (different manifest, different digest).
+        let manifest = ParsedManifest::Malformed(super::super::manifest::ManifestError::TooLarge);
+        registry.record(contract, d3, manifest);
+        {
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1], (contract, d2, d3));
+        }
+
+        // Rollback to an earlier revision fires again with old/new args.
+        registry.record(contract, d1, ParsedManifest::Absent);
+        {
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 3);
+            assert_eq!(events[2], (contract, d3, d1));
+        }
+    }
+
+    #[test]
+    fn revision_remove_resets_to_first_record_without_callback() {
+        let registry = RevisionRegistry::new();
+        let (events, callback) = callback_recorder();
+        registry.set_on_revision_change(callback);
+        let contract = id(5);
+        let d1 = BundleDigest::new([1u8; 32]);
+        let d2 = BundleDigest::new([2u8; 32]);
+
+        registry.record(contract, d1, ParsedManifest::Absent);
+        registry.remove(&contract);
+        assert!(events.lock().unwrap().is_empty());
+
+        registry.record(contract, d2, ParsedManifest::Absent);
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn wire_revision_revocation_revokes_grants_on_change() {
+        use crate::server::contract_security::{
+            GrantCheck, Scope, SecurityCore, TargetId, local_profile_id,
+        };
+
+        let security = std::sync::Arc::new(SecurityCore::new());
+        let registry = RevisionRegistry::new();
+        wire_revision_revocation(&registry, security.clone());
+        let contract = id(6);
+        let d1 = BundleDigest::new([1u8; 32]);
+        let d2 = BundleDigest::new([2u8; 32]);
+        let t0 = tokio::time::Instant::now();
+        let resource = TargetId::from_contract(&contract).encode();
+        security
+            .grants
+            .remember(
+                local_profile_id(),
+                contract,
+                d1,
+                Scope::ContractRead,
+                resource.clone(),
+                t0,
+                None,
+            )
+            .unwrap();
+
+        registry.record(contract, d1, ParsedManifest::Absent);
+        assert_eq!(
+            security.grants.check_record(
+                &local_profile_id(),
+                &contract,
+                d1,
+                Scope::ContractRead,
+                &resource,
+                t0,
+            ),
+            GrantCheck::Allow { generation: 1 }
+        );
+
+        registry.record(contract, d2, ParsedManifest::Absent);
+        assert_eq!(security.grants.epoch(&local_profile_id(), &contract), 1);
+        assert_eq!(
+            security.grants.check_record(
+                &local_profile_id(),
+                &contract,
+                d1,
+                Scope::ContractRead,
+                &resource,
+                t0,
+            ),
+            GrantCheck::Missing
+        );
     }
 }

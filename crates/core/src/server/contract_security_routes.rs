@@ -28,6 +28,7 @@ use serde::Deserialize;
 use tokio::time::Instant;
 
 use super::HostedMode;
+use super::contract_security::reset::ResetTokenStore;
 use super::contract_security::revision::{RevisionRegistry, RevisionSnapshot};
 use super::contract_security::{
     GrantDecision, ParsedManifest, Principal, ProfileId, SecurityCore, TICKET_TTL, ValidatedOrigin,
@@ -113,6 +114,41 @@ fn html_response(status: StatusCode, body: String) -> Response {
         Html(body),
     )
         .into_response()
+}
+
+/// Node-authored HTML whose single form may submit to one exact contract
+/// origin. Still no scripts (`default-src 'none'`).
+fn html_response_with_form_action(status: StatusCode, body: String, form_action: &str) -> Response {
+    let csp = format!(
+        "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; font-src 'none'; \
+         connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; \
+         base-uri 'none'; form-action {form_action}; frame-ancestors 'none'"
+    );
+    let mut response = Html(body).into_response();
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_str(&csp)
+            .unwrap_or_else(|_| axum::http::HeaderValue::from_static(PAGE_CSP)),
+    );
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        axum::http::header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 fn html_refuse(status: StatusCode, message: &str) -> Response {
@@ -239,7 +275,7 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
 }
 
-fn is_form_content_type(headers: &HeaderMap) -> bool {
+pub(crate) fn is_form_content_type(headers: &HeaderMap) -> bool {
     headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -251,32 +287,36 @@ fn is_form_content_type(headers: &HeaderMap) -> bool {
         })
 }
 
-/// Exact node origin: `http://` + the same authority as the request `Host`.
-fn origin_is_this_node(headers: &HeaderMap) -> bool {
+/// Exact single node `Origin` header value (`http://` + the request `Host`
+/// authority). Used both to validate CSRF and to bind the reset token.
+fn node_origin_header(headers: &HeaderMap) -> Option<String> {
     let mut origins = headers.get_all(axum::http::header::ORIGIN).iter();
-    let Some(origin) = origins.next().and_then(|value| value.to_str().ok()) else {
-        return false;
-    };
+    let origin = origins.next()?.to_str().ok()?;
     if origins.next().is_some() {
-        return false;
+        return None;
     }
     let Some((scheme, authority)) = origin.split_once("://") else {
-        return false;
+        return None;
     };
     if !scheme.eq_ignore_ascii_case("http") {
-        return false;
+        return None;
     }
     if authority.is_empty() || authority.contains(['/', '@', '?', '#', '\\', ' ', '\t']) {
-        return false;
+        return None;
     }
     let mut hosts = headers.get_all(axum::http::header::HOST).iter();
-    let Some(host) = hosts.next().and_then(|value| value.to_str().ok()) else {
-        return false;
-    };
+    let host = hosts.next()?.to_str().ok()?;
     if hosts.next().is_some() {
-        return false;
+        return None;
     }
-    authority.eq_ignore_ascii_case(host)
+    authority
+        .eq_ignore_ascii_case(host)
+        .then(|| origin.to_string())
+}
+
+/// Exact node origin: `http://` + the same authority as the request `Host`.
+fn origin_is_this_node(headers: &HeaderMap) -> bool {
+    node_origin_header(headers).is_some()
 }
 
 fn parse_app(text: &str) -> Option<ContractInstanceId> {
@@ -363,7 +403,7 @@ fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn parse_form(body: &[u8]) -> Option<HashMap<String, String>> {
+pub(crate) fn parse_form(body: &[u8]) -> Option<HashMap<String, String>> {
     if body.len() > MAX_BODY_BYTES {
         return None;
     }
@@ -679,25 +719,28 @@ fn render_permission_center(
         html.push_str("\"><input type=\"hidden\" name=\"app\" value=\"");
         html.push_str(&app_html);
         html.push_str(
-            "\"><button type=\"submit\" aria-label=\"Show browser data cleanup steps for app ",
+            "\"><button type=\"submit\" aria-label=\"Revoke access and review browser data cleanup for app ",
         );
         html.push_str(&html_escape(&digest_short));
-        html.push_str("\">Browser data cleanup steps</button></form>");
+        html.push_str("\">Erase app browser data</button></form>");
         html.push_str("</section>");
     }
 
     html.push_str(
-        "<section><h2>Clearing browser site data</h2>\
-         <p>Revoking access here changes node decisions and closes node sessions and tickets, but it does \
-         <strong>not</strong> erase data stored by the browser under the contract's own origin \
-         (<code>http://&lt;app-id&gt;.localhost:&lt;port&gt;</code>). A <code>Clear-Site-Data</code> \
-         response header sent by this node would clear only the node's own origin, not the contract \
-         origin, so Freenet does not claim browser cleanup by sending one.</p>\
-         <p>To clear an app's browser data: revoke its access above, close all of its tabs, then use the \
-         browser's site-data settings for the contract origin and remove its cookies, local storage, \
-         IndexedDB, cache storage and service workers. A new bundle revision shares the same hostname, so \
-         previously stored data can remain until it is cleared in the browser or a fresh browser profile \
-         is used.</p></section>",
+        "<section><h2>Access and browser data</h2>\
+         <p><strong>Revoke app access</strong> changes node decisions immediately and closes node sessions \
+         and tickets, but it does <strong>not</strong> erase data stored by the browser under the \
+         contract's own origin (<code>http://&lt;app-id&gt;.localhost:&lt;port&gt;</code>).</p>\
+         <p><strong>Erase app browser data</strong> first revokes the app's node access, then opens a \
+         node-owned confirmation page with a single-use reset form for that contract origin. Submitting \
+         that form explicitly on the contract-origin page sends <code>Clear-Site-Data: \"storage\", \
+         \"cache\"</code> for that app only (never a wildcard and never cookies). The node cannot prove \
+         the browser applied it, and a previously installed service worker or already-open page can \
+         interfere, so cleanup stays pending until the browser applies it. Close all of that app's tabs \
+         and use your browser's site-data settings for the contract origin if you need certainty.\
+         </p><p>A new bundle revision shares the same hostname, so data stored there can persist across \
+         revisions until it is cleared in the browser or a fresh browser profile is used. Other contract \
+         apps use separate origins and are unaffected.</p></section>",
     );
     html.push_str("</main></body></html>");
     html
@@ -778,15 +821,18 @@ async fn permission_revoke(
 
 async fn permission_clear_data(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    security: Option<Extension<Arc<SecurityCore>>>,
+    registry: Option<Extension<Arc<RevisionRegistry>>>,
+    reset_tokens: Option<Extension<Arc<ResetTokenStore>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     if let Some(refusal) = local_gate(connect_info.as_ref(), &headers) {
         return refusal;
     }
-    if !origin_is_this_node(&headers) {
+    let Some(node_origin) = node_origin_header(&headers) else {
         return html_refuse(StatusCode::FORBIDDEN, "origin mismatch");
-    }
+    };
     if !is_form_content_type(&headers) {
         return html_refuse(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -808,31 +854,78 @@ async fn permission_clear_data(
     let Some(app) = fields.get("app").and_then(|raw| parse_app(raw)) else {
         return html_refuse(StatusCode::BAD_REQUEST, "invalid app");
     };
+    let Some(Extension(security)) = security else {
+        return html_refuse(StatusCode::SERVICE_UNAVAILABLE, "node is not ready");
+    };
+    let Some(Extension(reset_tokens)) = reset_tokens else {
+        return html_refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "browser data cleanup is not ready",
+        );
+    };
+    // Erase app data revokes node access first; browser cleanup is a separate
+    // explicit step on the contract origin.
+    let report = security.revoke_app(&local_profile_id(), &app);
+    let revision = registry.and_then(|Extension(registry)| registry.current_digest(&app));
+    let token = match reset_tokens.mint_with_revision(&app, &node_origin, revision, Instant::now())
+    {
+        Ok(token) => token,
+        Err(_) => {
+            return html_refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not prepare browser data cleanup; try again",
+            );
+        }
+    };
     let port = loopback_host_port(&headers).unwrap_or(80);
-    let origin = ValidatedOrigin::for_contract(&app, port).canonical_form();
+    let contract_origin = ValidatedOrigin::for_contract(&app, port).canonical_form();
+    let action = format!("{contract_origin}/__freenet/reset");
     let app_html = html_escape(&app.encode());
-    let origin_html = html_escape(&origin);
-    html_response(
+    let origin_html = html_escape(&contract_origin);
+    let action_html = html_escape(&action);
+    let token_html = html_escape(token.expose());
+    let digest_short: String = revision
+        .map(|d| d.to_hex().chars().take(16).collect())
+        .unwrap_or_else(|| "unknown".to_string());
+    let digest_html = html_escape(&digest_short);
+    html_response_with_form_action(
         StatusCode::OK,
         format!(
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
              <title>Freenet browser data cleanup</title><style>\
+             body{{font-family:system-ui,sans-serif;max-width:64rem;margin:2rem auto;padding:0 1rem;line-height:1.5}}\
+             code{{word-break:break-all}}\
+             button{{font:inherit;padding:.4rem .8rem;cursor:pointer}}\
              button:focus-visible,a:focus-visible{{outline:3px solid #005fcc;outline-offset:2px}}\
-             </style></head><body><main><h1>Browser data cleanup</h1>\
-             <p>App: <code>{app_html}</code><br>Contract origin: <code>{origin_html}</code></p>\
-             <p><strong>Status: pending manual action. Nothing was deleted automatically.</strong></p>\
-             <p>This node did not send <code>Clear-Site-Data</code> and did not erase browser data. \
-             That response header would only clear the node's own origin, not the contract origin.</p>\
-             <ol><li>Revoke the app's access on the <a href=\"/permission/contract-origins\">Contract origins</a> \
-             page if you have not already done so.</li>\
-             <li>Close every open tab of this app.</li>\
-             <li>In your browser's site-data settings, remove cookies, local storage, IndexedDB, \
-             cache storage and service workers for <code>{origin_html}</code>.</li>\
-             <li>Reopen the app only if you intend to grant fresh access.</li></ol>\
-             <p>This is a node-owned confirmation of manual steps, not proof that the browser deleted \
-             anything. Data stored under the shared contract hostname can persist across bundle revisions \
-             until the browser clears it or a separate browser profile is used.</p></main></body></html>"
+             </style></head><body><main><h1>Erase app browser data</h1>\
+             <p>App: <code>{app_html}</code><br>Contract origin: <code>{origin_html}</code><br>\
+             Revision digest: <code>{digest_html}</code> (short)</p>\
+             <p><strong>Node access was revoked first: active sessions invalidated {}, unused launch \
+             tickets invalidated {}, remembered grants removed {}, new grant epoch {}.</strong></p>\
+             <p><strong>Status: cleanup pending manual action. Nothing in the browser has been deleted \
+             yet.</strong> The node cannot clear browser data from its own origin. To continue, click \
+             the explicit button below. It submits a single-use reset form to the contract's own \
+             origin ({origin_html}); the node never submits it automatically and this page runs no \
+             scripts.</p>\
+             <form method=\"post\" action=\"{action_html}\">\
+             <input type=\"hidden\" name=\"token\" value=\"{token_html}\">\
+             <button type=\"submit\" aria-label=\"Clear browser data for app {digest_html}\">\
+             Clear browser data for this app</button></form>\
+             <p>A response with <code>Clear-Site-Data: \"storage\", \"cache\"</code> asks the browser to \
+             clear that app origin's storage and cache, never a wildcard and never cookies. The node \
+             cannot prove deletion, and a previously installed service worker or an already-open page \
+             can interfere. Close every open tab of this app and check your browser's site-data \
+             settings for certainty. Other contract apps use separate origins and are unaffected. Data \
+             stored under the shared contract hostname can persist across bundle revisions until \
+             cleared.</p>\
+             <p><a href=\"/permission/contract-origins\">Back to contract origins</a></p>\
+             </main></body></html>",
+            report.sessions.len(),
+            report.tickets.len(),
+            report.affected_grants.len(),
+            report.epoch
         ),
+        &contract_origin,
     )
 }
 
@@ -877,11 +970,31 @@ mod tests {
         peer: SocketAddr,
         hosted: bool,
     ) -> Router {
-        routes()
+        router_with_reset(
+            security,
+            registry,
+            peer,
+            hosted,
+            Some(Arc::new(ResetTokenStore::new())),
+        )
+    }
+
+    fn router_with_reset(
+        security: Arc<SecurityCore>,
+        registry: Arc<RevisionRegistry>,
+        peer: SocketAddr,
+        hosted: bool,
+        reset_tokens: Option<Arc<ResetTokenStore>>,
+    ) -> Router {
+        let router = routes()
             .layer(Extension(security))
             .layer(Extension(registry))
             .layer(Extension(ConnectInfo(peer)))
-            .layer(Extension(HostedMode(hosted)))
+            .layer(Extension(HostedMode(hosted)));
+        match reset_tokens {
+            Some(store) => router.layer(Extension(store)),
+            None => router,
+        }
     }
 
     fn build_router(security: Arc<SecurityCore>, registry: Arc<RevisionRegistry>) -> Router {
@@ -1147,9 +1260,10 @@ mod tests {
         assert!(!body.contains("<img src=x onerror=alert(1)>"));
         assert!(body.contains("&lt;img src=x onerror=alert(1)&gt;"));
         assert!(body.contains("Clear-Site-Data"));
-        assert!(body.contains("Browser data cleanup steps"));
+        assert!(body.contains("Erase app browser data"));
         assert!(body.contains("Revoke app access"));
         assert!(body.contains("Revoke all app access"));
+        assert!(body.contains("Access and browser data"));
     }
 
     #[tokio::test]
@@ -1169,11 +1283,15 @@ mod tests {
         assert_eq!(send(&lan_router, req()).await.0, StatusCode::FORBIDDEN);
     }
 
-    fn extract_nonce(body: &str) -> String {
-        let marker = "name=\"nonce\" value=\"";
-        let start = body.find(marker).expect("nonce field") + marker.len();
-        let end = body[start..].find('"').expect("nonce end") + start;
+    fn extract_hidden_field(body: &str, name: &str) -> String {
+        let marker = format!("name=\"{name}\" value=\"");
+        let start = body.find(marker.as_str()).expect("hidden field") + marker.len();
+        let end = body[start..].find('"').expect("field end") + start;
         body[start..end].to_string()
+    }
+
+    fn extract_nonce(body: &str) -> String {
+        extract_hidden_field(body, "nonce")
     }
 
     #[tokio::test]
@@ -1256,9 +1374,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_data_returns_manual_instructions_without_clear_site_data_header() {
+    async fn clear_data_revokes_first_and_mints_explicit_contract_origin_reset_form() {
         let (security, registry) = populated();
-        let router = build_router(security, registry);
+        security
+            .grants
+            .remember(
+                local_profile_id(),
+                app_id(),
+                digest(),
+                Scope::ContractRead,
+                app_id().encode(),
+                Instant::now(),
+                None,
+            )
+            .unwrap();
+        let router = build_router(security.clone(), registry);
         let page = Request::get("/permission/contract-origins")
             .header("host", HOST)
             .body(Body::empty())
@@ -1276,12 +1406,68 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        // The Clear-Site-Data header is sent only on the contract origin later,
+        // never by the node-origin confirmation page.
         assert!(headers.get("clear-site-data").is_none());
+        assert_eq!(
+            headers.get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        let csp = headers
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(csp.contains("default-src 'none'"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(csp.contains("form-action http://"));
+        assert!(!csp.contains("script-src"));
+
+        // Revoke happened first and bumped the epoch.
+        assert_eq!(security.grants.epoch(&local_profile_id(), &app_id()), 1);
+        assert!(security.grants.is_empty());
+
+        let contract_origin = ValidatedOrigin::for_contract(&app_id(), 7509).canonical_form();
+        let action = format!("{contract_origin}/__freenet/reset");
+        let action_attr = format!("action=\"{action}\"");
+        assert!(body.contains(action_attr.as_str()));
+        assert!(body.contains("method=\"post\""));
         assert!(body.contains("pending manual action"));
-        assert!(body.contains("Nothing was deleted automatically"));
+        assert!(body.contains("Nothing in the browser has been deleted"));
+        assert!(body.contains("node never submits it automatically"));
         assert!(body.contains(&app_id().encode()));
-        assert!(body.contains("http://"));
-        assert!(body.contains(".localhost:7509"));
+        assert!(!body.contains("<script"));
+        let token = extract_hidden_field(&body, "token");
+        assert_eq!(token.len(), 43);
+        let token_field = format!("name=\"token\" value=\"{token}\"");
+        assert!(body.contains(token_field.as_str()));
+        assert!(body.contains("Clear browser data for this app"));
+    }
+
+    #[tokio::test]
+    async fn clear_data_without_reset_store_returns_503() {
+        let (security, registry) = populated();
+        let router = router_with_reset(security, registry, loopback(), false, None);
+        let page = Request::get("/permission/contract-origins")
+            .header("host", HOST)
+            .body(Body::empty())
+            .unwrap();
+        let (_, _, body) = send(&router, page).await;
+        let nonce = extract_nonce(&body);
+        let form = format!("nonce={nonce}&app={}", app_id().encode());
+        let (status, _, _) = send(
+            &router,
+            form_req(
+                "/permission/contract-origins/clear-data",
+                form,
+                Some(SELF_ORIGIN),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

@@ -264,7 +264,7 @@ fn apps_status_notice(snap: &Option<network_status::NetworkStatusSnapshot>) -> S
 }
 
 /// The "Apps and permissions" card. Empty on a hosted node, which does not
-/// serve `/permission/apps`.
+/// serve `/permission/apps` or the contract-origin Permission Center.
 fn apps_card(hosted: bool) -> &'static str {
     if hosted {
         ""
@@ -272,6 +272,7 @@ fn apps_card(hosted: bool) -> &'static str {
         r#"<div class="card">
             <h2>Apps and permissions</h2>
             <p class="note">Permissions you have given apps, such as running in the background. <a href="/permission/apps">Review or revoke</a>.</p>
+            <p class="note">Contract origins: <a href="/permission/contract-origins">review access and erase app browser data</a>.</p>
         </div>"#
     }
 }
@@ -499,6 +500,18 @@ mod tests {
         assert!(!body(Some(true)).await.contains("/permission/apps"));
         assert!(body(Some(false)).await.contains("/permission/apps"));
         assert!(body(None).await.contains("/permission/apps"));
+        // The contract-origin Permission Center is also non-hosted only.
+        assert!(
+            !body(Some(true))
+                .await
+                .contains("/permission/contract-origins")
+        );
+        assert!(
+            body(Some(false))
+                .await
+                .contains("/permission/contract-origins")
+        );
+        assert!(body(None).await.contains("/permission/contract-origins"));
     }
 
     /// Verifies emitted homepage markup only: Apps tab and panel precede
