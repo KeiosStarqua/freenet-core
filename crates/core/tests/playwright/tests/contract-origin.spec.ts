@@ -13,6 +13,7 @@ import * as path from "node:path";
 // `contract_origin_via_playwright` in crates/core/tests/playwright_shell.rs.
 //
 // RFC IDs (freenet-contract-origin-security.md §8) are in the test names:
+// Full security verification trigger.
 // R04, B01, B02, B03, B04, W01-W04, U01, U02. Strict-mode assertions are gated on
 // FREENET_STRICT_CONTRACT_ORIGINS=1 because the strict response policy is
 // behind a rollout flag; baseline assertions (exact origin, no iframe shell,
