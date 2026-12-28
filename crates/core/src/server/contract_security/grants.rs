@@ -547,11 +547,11 @@ impl GrantStore {
         let mut contract_bytes = BTreeSet::new();
         for entry in self.epochs.iter() {
             if &entry.key().0 == profile {
-                contract_bytes.insert(*entry.key().1.as_bytes());
+                contract_bytes.insert(*entry.key().1);
             }
         }
         for key in &keys {
-            contract_bytes.insert(*key.contract.as_bytes());
+            contract_bytes.insert(*key.contract);
         }
 
         let mut contract_epochs = Vec::with_capacity(contract_bytes.len());

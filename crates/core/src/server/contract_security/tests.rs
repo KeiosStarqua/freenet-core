@@ -479,7 +479,7 @@ fn classifies_every_client_request_variant() {
 
 #[test]
 fn batch_precheck_denies_all_before_any_side_effect() {
-    let mut clock = FakeClock::new();
+    let clock = FakeClock::new();
     let t0 = clock.now();
     let p = principal_for(1);
     let store = SessionStore::new();
@@ -508,7 +508,7 @@ fn batch_precheck_denies_all_before_any_side_effect() {
 
 #[test]
 fn ticket_is_base64url_single_use_and_bound() {
-    let mut clock = FakeClock::new();
+    let clock = FakeClock::new();
     let t0 = clock.now();
     let store = TicketStore::new();
     let p = principal_for(1);
@@ -914,7 +914,7 @@ fn storage_namespace_must_be_app_owned() {
 
 #[test]
 fn grant_generation_expiry_and_denial() {
-    let mut clock = FakeClock::new();
+    let clock = FakeClock::new();
     let t0 = clock.now();
     let app = contract(1);
     let grant = ScopeGrant::new(Scope::ContractRead, TargetId::from_contract(&app));

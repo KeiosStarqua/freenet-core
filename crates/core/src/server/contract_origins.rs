@@ -555,7 +555,7 @@ impl OriginLimiter {
         }
         let added = self
             .global_pending
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < self.config.pending_upgrades_global).then_some(current + 1)
             })
             .is_ok();

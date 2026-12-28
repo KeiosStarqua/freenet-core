@@ -14,6 +14,7 @@
 //! after restart.
 
 #![allow(dead_code)] // wiring lands in follow-up PR commits; remove when integrated
+#![allow(unused_imports)] // re-exports are the integration API; used once wired
 
 mod classification;
 mod grants;

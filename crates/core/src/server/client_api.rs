@@ -5704,7 +5704,7 @@ mod tests {
             axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
         ] {
             assert!(
-                !response.headers().contains_key(name),
+                !response.headers().contains_key(&name),
                 "strict policy must strip {name}"
             );
         }
