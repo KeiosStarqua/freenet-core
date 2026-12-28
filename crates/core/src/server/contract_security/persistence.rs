@@ -215,7 +215,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), GrantPersistenceError> 
         Ok(())
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(&temp_path);
+        drop(std::fs::remove_file(&temp_path));
     }
     result.map_err(GrantPersistenceError::from)
 }

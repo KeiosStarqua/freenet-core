@@ -524,11 +524,11 @@ mod tests {
         assert_eq!(registry.snapshot().len(), 1);
     }
 
-    fn callback_recorder() -> (
-        std::sync::Arc<std::sync::Mutex<Vec<(ContractInstanceId, BundleDigest, BundleDigest)>>>,
-        RevisionChangeCallback,
-    ) {
-        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    type RevisionEvents =
+        std::sync::Arc<std::sync::Mutex<Vec<(ContractInstanceId, BundleDigest, BundleDigest)>>>;
+
+    fn callback_recorder() -> (RevisionEvents, RevisionChangeCallback) {
+        let events: RevisionEvents = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = events.clone();
         let callback: RevisionChangeCallback =
             std::sync::Arc::new(move |contract, old_digest, new_digest| {

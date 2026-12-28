@@ -295,9 +295,7 @@ fn node_origin_header(headers: &HeaderMap) -> Option<String> {
     if origins.next().is_some() {
         return None;
     }
-    let Some((scheme, authority)) = origin.split_once("://") else {
-        return None;
-    };
+    let (scheme, authority) = origin.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("http") {
         return None;
     }
