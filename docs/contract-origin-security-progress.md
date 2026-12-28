@@ -1,8 +1,8 @@
 # Contract Origin Security RFC — implementation tracker
 
 Source RFC: `/home/keios/Downloads/freenet-contract-origin-security.md`
-Baseline: `0993e207d` (wave 1), current HEAD `f386b5082` (after wave 3/4 integration).
-Last updated: 2026-12-28 (wave 5/6/7 in progress)
+Baseline: `0993e207d` (wave 1), main HEAD `627e44d8c` (after wave 5/6/7 integration). Verification branch/PR: `test/security-ci` → PR #1 (runs full CI incl unit/integration + Playwright).
+Last updated: 2026-12-28 (wave 5/6/7 integrated; PR #1 full CI running)
 
 Status legend: DONE / PARTIAL / MISSING / VERIFIED (CI evidence).
 
@@ -43,9 +43,9 @@ Status legend: DONE / PARTIAL / MISSING / VERIFIED (CI evidence).
 | R-PR5-1 | External fetch broker (registry, typed ops, SSRF policy, limits) | DONE module + WS JSON integration | `external_fetch.rs`, `websocket.rs`, `server.rs` | yes (disabled default, empty registry) | unit tests | endpoint config/registry wiring still operator work |
 | R-PR5-2 | Broker grant/revocation/audit + SDK/tests | PARTIAL | `external_fetch.rs`, `websocket.rs` | WS yes | unit tests | no TS SDK; revocation recheck post-fetch only |
 | R-PR6-1 | Managed Linux browser sandbox (netns, profile, IPC, fail-closed) | PARTIAL module/launch plan; supervisor/proxy absent | `managed_browser.rs` | not wired to CLI | unit tests | netns plan/fail-closed/profile cleanup; real supervisor binary missing |
-| R-PR6-2 | Managed mode UI/status/docs/tests | IN PROGRESS (wave 5 agent) | routes/UI/docs | — | — | status route/panel + docs being added |
-| R-TEST-1 | All 18 RFC acceptance tests executed (R/B/W/U/E/M/C) | PARTIAL | Playwright/Rust tests | — | coverage added | full execution on PR/test workflow still pending |
-| R-DOC-1 | Docs: config, strict mode, permissions, broker, managed mode, migration | IN PROGRESS (wave 7 agent) | docs | — | — | docs/contract-origin-security.md etc being written |
+| R-PR6-2 | Managed mode UI/status/docs/tests | DONE status route/panel/docs; supervisor/proxy helper still absent | `managed_browser.rs`, `contract_security_routes.rs`, `docs/managed-browser.md` | status only | unit tests | ordinary/no-confinement reported honestly |
+| R-TEST-1 | All 18 RFC acceptance tests executed (R/B/W/U/E/M/C) | IN PROGRESS | Playwright/Rust tests | — | U01/U02/W03/W04 added | full execution on PR #1 CI/pending |
+| R-DOC-1 | Docs: config, strict mode, permissions, broker, managed mode, migration | DONE | `docs/contract-origin-security.md`, `contract-origin-manifest.md`, `external-fetch-broker.md`, `managed-browser.md`, `contract-origins.md` | — | — | docs written; limitations documented |
 
 ## RFC acceptance test map (R01-R05, B01-B04, W01-W04, U01-U02, E01, M01, C01)
 
@@ -60,10 +60,4 @@ Status legend: DONE / PARTIAL / MISSING / VERIFIED (CI evidence).
 
 ## Next actions (wave 2, in flight)
 
-1. Runtime WS auth + operation authorization wiring (agent W2-A).
-2. Revision registry + manifest read from verified bundle (agent W2-C).
-3. Launcher/ticket + Permission Center routes/UI (agent W2-D).
-4. External fetch broker module (agent W4).
-5. Managed Linux browser sandbox module (agent W5).
-6. Playwright + integration acceptance tests (agent W2-E).
-7. Lead integrates `server.rs` extensions, wires revision registry into WS/launcher, pushes to fork main, monitors CI, then updates this tracker.
+Wave 5/6/7 status: managed status UI + docs, U01/U02/W03/W04 acceptance tests, effective-scope ticket/grant fail-closed, revision-bound reset tokens, baseline error headers, and safe revision-transition revocation are integrated on main (`627e44d8c`). Fmt+clippy green on run 52261285720. Full test suite is running via PR #1 on branch `test/security-ci` (CI run 52262663680 + Shell Playwright 52262663649); monitor and fix failures next.
