@@ -521,7 +521,7 @@ async fn issue_ticket(
                 // revision; remember it so later launches need not re-approve.
                 if security
                     .grants
-                    .remember_scope_grant(&profile, &app, revision, scope, now, None)
+                    .remember_scope_grant(profile.clone(), app, revision, scope, now, None)
                     .is_err()
                 {
                     return json_refuse(
