@@ -49,8 +49,8 @@ case-insensitive while the base58 contract key is not.
   refused; only the contract's own `http(s)://<host>:<port>` is accepted.
 - Contract-origin pages cannot reach node-wide APIs or another contract:
   paths are confined to the host's contract, and cross-contract
-  `/v{1,2}/contract/web/<other>/` navigations are redirected to the node's
-  own host (`localhost:<port>`).
+  `/v{1,2}/contract/web/<other>/` navigations are redirected to the target
+  contract's own origin (`http://<base32(other)>.localhost:<port>/...`).
 
 ## Known limitations (follow-ups)
 

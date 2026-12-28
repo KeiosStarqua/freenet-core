@@ -261,11 +261,17 @@ async fn contract_origin_middleware(mut req: Request, next: Next) -> Response {
                     ) else {
                         return (StatusCode::NOT_FOUND, "Not found").into_response();
                     };
-                    let host = match port {
-                        Some(p) => format!("localhost:{p}"),
-                        None => "localhost".to_string(),
+                    let Ok(target) = ContractInstanceId::from_base58(seg) else {
+                        return (StatusCode::NOT_FOUND, "Not found").into_response();
                     };
-                    return redirect(StatusCode::FOUND, &format!("http://{host}{canonical}"));
+                    let prefix = format!("/v1/contract/web/{seg}/");
+                    let rest = canonical.strip_prefix(&prefix).unwrap_or_default();
+                    let host = contract_origin_host(&target);
+                    let authority = match port {
+                        Some(p) => format!("{host}:{p}"),
+                        None => host,
+                    };
+                    return redirect(StatusCode::FOUND, &format!("http://{authority}/{rest}"));
                 }
                 return (StatusCode::NOT_FOUND, "Not found").into_response();
             }
@@ -449,6 +455,40 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(body.is_empty() || !body.contains(&key));
+    }
+
+    #[tokio::test]
+    async fn cross_contract_navigation_redirects_to_target_origin() {
+        use tower::ServiceExt;
+        let contract = id();
+        let host = format!("{}:7509", contract_origin_host(&contract));
+        let other = ContractInstanceId::new([9u8; 32]);
+        let other_host = format!("{}:7509", contract_origin_host(&other));
+        let app = wrap_router(axum::Router::new().fallback(echo_rewritten));
+
+        let mut req = loopback_request(
+            Method::GET,
+            &format!("/v1/contract/web/{other}/page2?x=1&__sandbox=1"),
+            &host,
+        );
+        req.headers_mut()
+            .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert_eq!(
+            resp.headers().get(header::LOCATION).unwrap(),
+            &format!("http://{other_host}/page2?x=1")
+        );
+
+        let mut req = loopback_request(Method::GET, &format!("/v2/contract/web/{other}/"), &host);
+        req.headers_mut()
+            .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert_eq!(
+            resp.headers().get(header::LOCATION).unwrap(),
+            &format!("http://{other_host}/")
+        );
     }
 
     #[tokio::test]
