@@ -343,9 +343,23 @@ const RESET_FAILURE_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta c
 
 const INERT_DENIED_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Blocked</title></head><body><p>This request was blocked by the local node's origin policy.</p></body></html>";
 
+const CONFIRM_OPEN_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Confirm opening Freenet app</title></head><body><p>You followed a link from another site to this Freenet app. No app code has run.</p><p><a href=\"\">Open this app</a></p></body></html>";
+
 /// Node-generated, script-free denial page (no contract code involved).
 fn inert_denied_response() -> Response {
     let mut resp = (StatusCode::FORBIDDEN, INERT_DENIED_HTML).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    apply_baseline_security_headers(&mut resp);
+    resp
+}
+
+/// Script-free cross-origin entry page. Clicking its link reloads the same
+/// URL as a same-origin navigation, which the middleware then admits.
+fn inert_confirmation_response() -> Response {
+    let mut resp = (StatusCode::FORBIDDEN, CONFIRM_OPEN_HTML).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
@@ -433,17 +447,41 @@ async fn handle_reset_request(req: Request, contract: ContractInstanceId) -> Res
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FetchMetadata {
+    Allow,
+    /// Cross-site top-level GET/HEAD document navigation: no app code runs
+    /// until the user clicks the node-authored confirmation link.
+    Confirm,
+    Deny,
+}
+
 /// Fetch Metadata defense in depth. Missing metadata is allowed (curl/tests),
-/// but never confers privilege. Cross-site and same-site are denied; address
-/// bar (`none`) and `same-origin` are allowed. Unknown values fail closed.
-fn fetch_metadata_denied(headers: &HeaderMap) -> bool {
+/// but never confers privilege. Address bar (`none`) and `same-origin` are
+/// allowed. Cross-site top-level document navigation gets a confirmation page
+/// (clicking its link is same-origin). Same-site and all other cross-site
+/// requests are denied; unknown values fail closed.
+fn fetch_metadata_decision(method: &Method, headers: &HeaderMap) -> FetchMetadata {
     let Some(site) = headers.get("sec-fetch-site") else {
-        return false;
+        return FetchMetadata::Allow;
     };
     let Ok(site) = site.to_str() else {
-        return true;
+        return FetchMetadata::Deny;
     };
-    !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none"))
+    if site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none") {
+        return FetchMetadata::Allow;
+    }
+    let is_document = headers
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("document"));
+    if site.eq_ignore_ascii_case("cross-site")
+        && is_document
+        && (method == &Method::GET || method == &Method::HEAD)
+    {
+        return FetchMetadata::Confirm;
+    }
+    FetchMetadata::Deny
 }
 
 fn redirect(status: StatusCode, location: &str) -> Response {
@@ -898,8 +936,10 @@ async fn contract_origin_middleware(
     if path == RESET_PATH {
         return handle_reset_request(req, contract).await;
     }
-    if fetch_metadata_denied(req.headers()) {
-        return inert_denied_response();
+    match fetch_metadata_decision(req.method(), req.headers()) {
+        FetchMetadata::Allow => {}
+        FetchMetadata::Confirm => return inert_confirmation_response(),
+        FetchMetadata::Deny => return inert_denied_response(),
     }
 
     let key = contract.to_string();
@@ -1641,28 +1681,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_metadata_rejects_cross_site_document_navigation() {
+    async fn cross_site_document_navigation_confirms_before_opening() {
         let contract = id();
         let host = format!("{}:7509", contract_origin_host(&contract));
         let app = wrap_router(axum::Router::new().fallback(echo_rewritten));
 
-        for site in ["cross-site", "same-site", "bogus"] {
+        // A click from the dashboard/link resolves to the node redirect and
+        // then arrives at the contract origin marked cross-site; it must show
+        // the inert confirmation page rather than a dead-end denial.
+        let mut req = loopback_request(Method::GET, "/page", &host);
+        req.headers_mut()
+            .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+        req.headers_mut()
+            .insert("sec-fetch-mode", HeaderValue::from_static("navigate"));
+        req.headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        let (status, headers, body) = status_headers_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(headers.get(header::LOCATION).is_none());
+        assert!(
+            headers
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("default-src 'none'")
+        );
+        assert!(!body.contains("<script"));
+        assert!(body.contains(r#"<a href="">Open this app</a>"#));
+
+        // Clicking that link reloads the same URL as a same-origin navigation,
+        // which is admitted.
+        let mut req = loopback_request(Method::GET, "/page", &host);
+        req.headers_mut()
+            .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+        req.headers_mut()
+            .insert("sec-fetch-mode", HeaderValue::from_static("navigate"));
+        req.headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        let (status, _) = status_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Same-site and unknown values stay hard-denied (no confirmation link).
+        for site in ["same-site", "bogus"] {
             let mut req = loopback_request(Method::GET, "/page", &host);
             req.headers_mut()
                 .insert("sec-fetch-dest", HeaderValue::from_static("document"));
             req.headers_mut()
                 .insert("sec-fetch-site", HeaderValue::from_str(site).unwrap());
-            let (status, headers, body) = status_headers_and_body(&app, req).await;
+            let (status, body) = status_and_body(&app, req).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "site {site}");
-            assert!(headers.get(header::LOCATION).is_none());
-            assert!(
-                headers
-                    .get(header::CONTENT_SECURITY_POLICY)
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .contains("default-src 'none'")
-            );
+            assert!(!body.contains("<a href"), "site {site}");
             assert!(!body.contains("<script"));
         }
 
@@ -1676,14 +1745,17 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "site {site}");
         }
 
-        // Cross-site resource request is denied too.
-        let mut req = loopback_request(Method::GET, "/asset.js", &host);
-        req.headers_mut()
-            .insert("sec-fetch-dest", HeaderValue::from_static("script"));
-        req.headers_mut()
-            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
-        let (status, _) = status_and_body(&app, req).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Cross-site resource requests stay hard-denied.
+        for dest in ["script", "image", "iframe", "empty"] {
+            let mut req = loopback_request(Method::GET, "/asset.js", &host);
+            req.headers_mut()
+                .insert("sec-fetch-dest", HeaderValue::from_str(dest).unwrap());
+            req.headers_mut()
+                .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+            let (status, body) = status_and_body(&app, req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "dest {dest}");
+            assert!(!body.contains("<a href"), "dest {dest}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -54,6 +54,11 @@ case-insensitive while the base58 contract key is not.
   paths are confined to the host's contract, and cross-contract
   `/v{1,2}/contract/web/<other>/` navigations are redirected to the target
   contract's own origin (`http://<base32(other)>.localhost:<port>/...`).
+- A cross-site top-level document navigation (for example clicking an app link
+  on the node dashboard and following its redirect) first lands on a
+  script-free node confirmation page; clicking its link reloads the same URL
+  as a same-origin navigation. Cross-site subresources and `same-site` requests
+  are refused.
 
 ## Strict mode (pilot flag)
 

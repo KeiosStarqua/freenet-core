@@ -151,8 +151,12 @@ Routing on a contract host (default deny):
   resource loads (and non-document/non-GET requests) return 404. No cross-origin
   resource redirect is allowed.
 - Fetch Metadata defense in depth: `Sec-Fetch-Site` other than `same-origin` or
-  `none` gets the inert node-authored 403 denial page; missing metadata is
-  allowed (non-browser clients) but confers no privilege.
+  `none` is normally refused with the inert node-authored 403 denial page
+  (`same-site` included; missing metadata is allowed for non-browser clients but
+  confers no privilege). Cross-site top-level `GET`/`HEAD` document navigation
+  instead gets an inert node-authored confirmation page whose same-URL link
+  reloads as a `same-origin` navigation; no app code runs until the user clicks
+  it. This keeps dashboard/legacy links and node-origin redirects working.
 - Legacy node-origin links on loopback hosts (`localhost`, `127.0.0.1`,
   `freenet.localhost`, `[::1]`) to `/v{1,2}/contract/web/<key>/...` are
   302-redirected to the contract's own origin only for top-level `GET`
