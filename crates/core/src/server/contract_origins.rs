@@ -187,7 +187,7 @@ pub(crate) fn contract_for_host(host_header: &str) -> Option<ContractInstanceId>
 /// must be rejected rather than falling through to the node router).
 fn looks_like_contract_host(raw: &str) -> bool {
     let base = raw.split(':').next().unwrap_or(raw).to_ascii_lowercase();
-    base.ends_with(".localhost") || base.ends_with(".localhost.")
+    base != "freenet.localhost" && (base.ends_with(".localhost") || base.ends_with(".localhost."))
 }
 
 /// Whether `origin` is exactly the same origin as the request's Host on a
