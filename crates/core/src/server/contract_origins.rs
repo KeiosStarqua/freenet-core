@@ -477,7 +477,7 @@ fn fetch_metadata_decision(method: &Method, headers: &HeaderMap) -> FetchMetadat
         .is_some_and(|v| v.eq_ignore_ascii_case("document"));
     if site.eq_ignore_ascii_case("cross-site")
         && is_document
-        && (method == &Method::GET || method == &Method::HEAD)
+        && (method == Method::GET || method == Method::HEAD)
     {
         return FetchMetadata::Confirm;
     }
