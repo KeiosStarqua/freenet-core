@@ -339,6 +339,26 @@ impl GrantStore {
         }
     }
 
+    /// Read-only snapshot of remembered grant records for one app, sorted for
+    /// stable display. Used by the Permission Center; never by authorization.
+    pub fn records_for_app(
+        &self,
+        profile: &ProfileId,
+        contract: &ContractInstanceId,
+    ) -> Vec<GrantRecord> {
+        let mut records: Vec<GrantRecord> = self
+            .records
+            .iter()
+            .filter(|entry| &entry.key().profile == profile && &entry.key().contract == contract)
+            .map(|entry| entry.value().clone())
+            .collect();
+        records.sort_by(|a, b| {
+            (a.operation, a.canonical_resource.as_str())
+                .cmp(&(b.operation, b.canonical_resource.as_str()))
+        });
+        records
+    }
+
     /// Remembered, unexpired allow records for this exact verified revision.
     pub fn user_grants(
         &self,

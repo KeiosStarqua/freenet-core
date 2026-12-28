@@ -1242,6 +1242,8 @@ async fn contract_origin_via_playwright() -> anyhow::Result<()> {
         let url_b = format!("http://{host_b}/");
         let node_origin = format!("http://127.0.0.1:{}/", node.ws_port);
         let node_shell = shell_url.clone();
+        let key_a = contract_key.clone();
+        let key_b_env = key_b.clone();
         // FREENET_STRICT_CONTRACT_ORIGINS is read by the node in-process and
         // inherited by `npx playwright test`; forward it explicitly too so the
         // child gets it even if that default inheritance ever changes.
@@ -1252,6 +1254,8 @@ async fn contract_origin_via_playwright() -> anyhow::Result<()> {
                 ("FREENET_CONTRACT_ORIGIN_URL_B", url_b),
                 ("FREENET_NODE_ORIGIN_URL", node_origin),
                 ("FREENET_NODE_SHELL_URL", node_shell),
+                ("FREENET_CONTRACT_ORIGIN_KEY_A", key_a),
+                ("FREENET_CONTRACT_ORIGIN_KEY_B", key_b_env),
             ];
             if let Some(strict) = strict_env {
                 env.push(("FREENET_STRICT_CONTRACT_ORIGINS", strict));

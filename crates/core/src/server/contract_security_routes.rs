@@ -1,0 +1,1309 @@
+//! Trusted launch/ticket HTTP surface and node-owned Permission Center.
+//!
+//! Tickets are issued only to a native/local trusted launcher: the request must
+//! come from a loopback peer over a loopback `Host`, carry no `Origin`, no
+//! `Sec-Fetch-*` header and no forwarding headers, arrive on a non-hosted node,
+//! and be a bounded JSON POST. No approval is ever accepted on a contract host
+//! (the contract-origin router blocks `/permission/*` there).
+//!
+//! The Permission Center lives on the node's own origin and is node-authored
+//! HTML only: every dynamic value is escaped, responses are `no-store`,
+//! non-framed and CSP-locked to no scripts. Revoke and cleanup forms require an
+//! exact node `Origin` and a single-use CSRF nonce minted on page render.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::ConnectInfo;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use dashmap::DashMap;
+use freenet_stdlib::prelude::ContractInstanceId;
+use serde::Deserialize;
+use tokio::time::Instant;
+
+use super::HostedMode;
+use super::contract_security::revision::{RevisionRegistry, RevisionSnapshot};
+use super::contract_security::{
+    GrantDecision, ParsedManifest, Principal, ProfileId, SecurityCore, TICKET_TTL, ValidatedOrigin,
+    WS_TICKET_AUDIENCE, local_profile_id,
+};
+use crate::client_events::types::is_loopback_source;
+
+/// Largest request body accepted by these routes.
+const MAX_BODY_BYTES: usize = 4096;
+
+/// Single-use CSRF nonces live only in memory, expire, and are capped so an
+/// endless page refresh cannot grow the map without bound.
+const NONCE_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_NONCES: usize = 256;
+
+static NONCES: LazyLock<DashMap<String, Instant>> = LazyLock::new(DashMap::new);
+
+const PAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; font-src 'none'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+pub(crate) fn routes() -> Router {
+    let refused = || axum::middleware::from_fn(refuse_when_hosted);
+    Router::new()
+        .route(
+            "/v1/contract-security/tickets",
+            post(issue_ticket).layer(refused()),
+        )
+        .route(
+            "/v1/contract-security/revoke",
+            post(revoke_native).layer(refused()),
+        )
+        .route(
+            "/permission/contract-origins",
+            get(permission_center_page).layer(refused()),
+        )
+        .route(
+            "/permission/contract-origins/revoke",
+            post(permission_revoke).layer(refused()),
+        )
+        .route(
+            "/permission/contract-origins/clear-data",
+            post(permission_clear_data).layer(refused()),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+}
+
+async fn refuse_when_hosted(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    match req.extensions().get::<HostedMode>() {
+        Some(HostedMode(false)) => next.run(req).await,
+        Some(HostedMode(true)) => json_refuse(
+            StatusCode::FORBIDDEN,
+            "a hosted node does not serve this route",
+        ),
+        None => json_refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "contract security routes are misconfigured",
+        ),
+    }
+}
+
+fn json_refuse(status: StatusCode, reason: impl Into<String>) -> Response {
+    (
+        status,
+        [("Cache-Control", "no-store")],
+        Json(serde_json::json!({ "error": reason.into() })),
+    )
+        .into_response()
+}
+
+fn json_ok(value: serde_json::Value) -> Response {
+    ([("Cache-Control", "no-store")], Json(value)).into_response()
+}
+
+fn html_response(status: StatusCode, body: String) -> Response {
+    (
+        status,
+        [
+            ("Content-Security-Policy", PAGE_CSP),
+            ("X-Frame-Options", "DENY"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "no-referrer"),
+            ("Cache-Control", "no-store"),
+        ],
+        Html(body),
+    )
+        .into_response()
+}
+
+fn html_refuse(status: StatusCode, message: &str) -> Response {
+    html_response(
+        status,
+        format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+             <title>Freenet Permission Center</title></head><body><main>\
+             <h1>Request refused</h1><p>{}</p></main></body></html>",
+            html_escape(message)
+        ),
+    )
+}
+
+fn html_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#x27;")
+}
+
+fn has_forwarding_headers(headers: &HeaderMap) -> bool {
+    headers.keys().any(|name| {
+        let name = name.as_str();
+        name.starts_with("x-forwarded-")
+            || matches!(
+                name,
+                "forwarded"
+                    | "x-real-ip"
+                    | "via"
+                    | "true-client-ip"
+                    | "cf-connecting-ip"
+                    | "x-client-ip"
+            )
+    })
+}
+
+/// Parse a loopback `Host` header and return its port (80 when omitted).
+/// Rejects missing/invalid Host values, non-loopback names, empty or invalid
+/// ports, and repeated Host headers.
+fn loopback_host_port(headers: &HeaderMap) -> Option<u16> {
+    let mut values = headers.get_all(axum::http::header::HOST).iter();
+    let raw = values.next()?.to_str().ok()?.to_ascii_lowercase();
+    if values.next().is_some() {
+        return None;
+    }
+    let (name, port) = if let Some(rest) = raw.strip_prefix('[') {
+        let (inner, after) = rest.split_once(']')?;
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?)
+        };
+        (format!("[{inner}]"), port)
+    } else {
+        match raw.split_once(':') {
+            Some((name, port)) => (name.to_string(), Some(port)),
+            None => (raw.clone(), None),
+        }
+    };
+    if !matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        return None;
+    }
+    match port {
+        None => Some(80),
+        Some(port) if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) => None,
+        Some(port) => port.parse::<u16>().ok().filter(|port| *port != 0),
+    }
+}
+
+fn local_gate(
+    connect_info: Option<&Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    let peer_loopback = connect_info.is_some_and(|Extension(ci)| is_loopback_source(ci.0.ip()));
+    if !peer_loopback {
+        return Some(json_refuse(StatusCode::FORBIDDEN, "loopback only"));
+    }
+    if has_forwarding_headers(headers) {
+        return Some(json_refuse(
+            StatusCode::FORBIDDEN,
+            "proxied requests are refused",
+        ));
+    }
+    if loopback_host_port(headers).is_none() {
+        return Some(json_refuse(StatusCode::FORBIDDEN, "loopback host only"));
+    }
+    None
+}
+
+/// Native launcher gate: local loopback only, no browser metadata, no Origin.
+fn native_gate(
+    connect_info: Option<&Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    if let Some(refusal) = local_gate(connect_info, headers) {
+        return Some(refusal);
+    }
+    if headers.contains_key(axum::http::header::ORIGIN) {
+        return Some(json_refuse(
+            StatusCode::FORBIDDEN,
+            "this endpoint is for native clients; requests with an Origin are refused",
+        ));
+    }
+    if headers
+        .keys()
+        .any(|name| name.as_str().starts_with("sec-fetch-"))
+    {
+        return Some(json_refuse(
+            StatusCode::FORBIDDEN,
+            "this endpoint is for native clients; browser requests are refused",
+        ));
+    }
+    None
+}
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+}
+
+fn is_form_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| {
+            media
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
+}
+
+/// Exact node origin: `http://` + the same authority as the request `Host`.
+fn origin_is_this_node(headers: &HeaderMap) -> bool {
+    let mut origins = headers.get_all(axum::http::header::ORIGIN).iter();
+    let Some(origin) = origins.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    if origins.next().is_some() {
+        return false;
+    }
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    if authority.is_empty() || authority.contains(['/', '@', '?', '#', '\\', ' ', '\t']) {
+        return false;
+    }
+    let mut hosts = headers.get_all(axum::http::header::HOST).iter();
+    let Some(host) = hosts.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    if hosts.next().is_some() {
+        return false;
+    }
+    authority.eq_ignore_ascii_case(host)
+}
+
+fn parse_app(text: &str) -> Option<ContractInstanceId> {
+    let id = ContractInstanceId::from_base58(text).ok()?;
+    (id.encode() == text).then_some(id)
+}
+
+#[derive(Deserialize)]
+struct AppBody {
+    app: String,
+}
+
+fn parse_json_body<T: serde::de::DeserializeOwned>(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<T, Box<Response>> {
+    if !is_json_content_type(headers) {
+        return Err(Box::new(json_refuse(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected application/json",
+        )));
+    }
+    serde_json::from_slice(body)
+        .map_err(|_| Box::new(json_refuse(StatusCode::BAD_REQUEST, "invalid body")))
+}
+
+fn random_nonce() -> String {
+    // OsRng, not GlobalRng: a CSRF nonce is a credential and must not come
+    // from a deterministic simulation seed (`.claude/rules/code-style.md`,
+    // the OsRng exception for nonce generation).
+    use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn mint_nonce() -> String {
+    let now = Instant::now();
+    NONCES.retain(|_, deadline| now < *deadline);
+    if NONCES.len() >= MAX_NONCES {
+        if let Some(oldest) = NONCES
+            .iter()
+            .min_by_key(|entry| *entry.value())
+            .map(|entry| entry.key().clone())
+        {
+            NONCES.remove(&oldest);
+        }
+    }
+    let nonce = random_nonce();
+    NONCES.insert(nonce.clone(), now + NONCE_TTL);
+    nonce
+}
+
+fn consume_nonce(nonce: &str) -> bool {
+    let now = Instant::now();
+    matches!(NONCES.remove(nonce), Some((_, deadline)) if now < deadline)
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return None;
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16)?;
+                let lo = (bytes[i + 2] as char).to_digit(16)?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parse_form(body: &[u8]) -> Option<HashMap<String, String>> {
+    if body.len() > MAX_BODY_BYTES {
+        return None;
+    }
+    let raw = std::str::from_utf8(body).ok()?;
+    let mut fields = HashMap::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(key)?;
+        let value = percent_decode(value)?;
+        if key.is_empty() || fields.len() >= 16 {
+            return None;
+        }
+        fields.insert(key, value);
+    }
+    Some(fields)
+}
+
+// ---------------------------------------------------------------------------
+// Trusted launcher endpoints (native/local only)
+// ---------------------------------------------------------------------------
+
+async fn issue_ticket(
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    security: Option<Extension<Arc<SecurityCore>>>,
+    registry: Option<Extension<Arc<RevisionRegistry>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(refusal) = native_gate(connect_info.as_ref(), &headers) {
+        return refusal;
+    }
+    let body: AppBody = match parse_json_body(&headers, &body) {
+        Ok(body) => body,
+        Err(refusal) => return *refusal,
+    };
+    let Some(app) = parse_app(&body.app) else {
+        return json_refuse(StatusCode::BAD_REQUEST, "invalid app");
+    };
+    let Some(Extension(security)) = security else {
+        return json_refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "contract security is not ready",
+        );
+    };
+    let Some(Extension(registry)) = registry else {
+        return json_refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "revision registry is not ready",
+        );
+    };
+    let Some(revision) = registry.current_digest(&app) else {
+        return json_refuse(
+            StatusCode::NOT_FOUND,
+            "no verified bundle revision for this app",
+        );
+    };
+    let Some(manifest) = registry.manifest(&app) else {
+        return json_refuse(
+            StatusCode::NOT_FOUND,
+            "no verified bundle revision for this app",
+        );
+    };
+    let manifest = match manifest {
+        ParsedManifest::Valid(manifest) => manifest,
+        ParsedManifest::Absent => {
+            return json_refuse(
+                StatusCode::FORBIDDEN,
+                "app manifest is absent; public rendering only",
+            );
+        }
+        ParsedManifest::Malformed(err) => {
+            return json_refuse(StatusCode::FORBIDDEN, err.diagnostic());
+        }
+    };
+    let Some(port) = loopback_host_port(&headers) else {
+        return json_refuse(StatusCode::BAD_REQUEST, "invalid host");
+    };
+    let profile = local_profile_id();
+    let epoch = security.grants.epoch(&profile, &app);
+    let principal = Principal::new(
+        profile,
+        app,
+        revision,
+        ValidatedOrigin::for_contract(&app, port),
+        epoch,
+    );
+    let scopes = manifest.scope_set();
+    match security.issue_ticket(principal, scopes, WS_TICKET_AUDIENCE, Instant::now()) {
+        Ok(issued) => json_ok(serde_json::json!({
+            "ticket": issued.expose(),
+            "expires_in_secs": TICKET_TTL.as_secs(),
+            "app": app.encode(),
+            "revision": revision.to_hex(),
+        })),
+        Err(_) => json_refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "could not issue a launch ticket",
+        ),
+    }
+}
+
+async fn revoke_native(
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    security: Option<Extension<Arc<SecurityCore>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(refusal) = native_gate(connect_info.as_ref(), &headers) {
+        return refusal;
+    }
+    let body: AppBody = match parse_json_body(&headers, &body) {
+        Ok(body) => body,
+        Err(refusal) => return *refusal,
+    };
+    let Some(app) = parse_app(&body.app) else {
+        return json_refuse(StatusCode::BAD_REQUEST, "invalid app");
+    };
+    let Some(Extension(security)) = security else {
+        return json_refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "contract security is not ready",
+        );
+    };
+    let profile = local_profile_id();
+    let report = security.revoke_app(&profile, &app);
+    json_ok(serde_json::json!({
+        "ok": true,
+        "app": app.encode(),
+        "epoch": report.epoch,
+        "sessions_invalidated": report.sessions.len(),
+        "tickets_invalidated": report.tickets.len(),
+        "grants_removed": report.affected_grants.len(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Permission Center (node-owned UI)
+// ---------------------------------------------------------------------------
+
+async fn permission_center_page(
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    security: Option<Extension<Arc<SecurityCore>>>,
+    registry: Option<Extension<Arc<RevisionRegistry>>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(refusal) = local_gate(connect_info.as_ref(), &headers) {
+        return refusal;
+    }
+    if headers.contains_key(axum::http::header::ORIGIN) && !origin_is_this_node(&headers) {
+        return html_refuse(StatusCode::FORBIDDEN, "origin mismatch");
+    }
+    let Some(Extension(security)) = security else {
+        return html_refuse(StatusCode::SERVICE_UNAVAILABLE, "node is not ready");
+    };
+    let Some(Extension(registry)) = registry else {
+        return html_refuse(StatusCode::SERVICE_UNAVAILABLE, "node is not ready");
+    };
+    let profile = local_profile_id();
+    let snapshots = registry.snapshot();
+    let nonce = mint_nonce();
+    let html = render_permission_center(&nonce, &snapshots, &security, &profile);
+    html_response(StatusCode::OK, html)
+}
+
+fn render_permission_center(
+    nonce: &str,
+    snapshots: &[RevisionSnapshot],
+    security: &SecurityCore,
+    profile: &ProfileId,
+) -> String {
+    let nonce = html_escape(nonce);
+    let mut html = String::new();
+    html.push_str(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>Freenet contract origins</title><style>\
+         body{font-family:system-ui,sans-serif;max-width:64rem;margin:2rem auto;padding:0 1rem;line-height:1.5}\
+         section.app{border:1px solid #888;border-radius:6px;padding:1rem;margin:1rem 0}\
+         code{word-break:break-all}\
+         button{font:inherit;padding:.4rem .8rem;cursor:pointer}\
+         button:focus-visible,a:focus-visible{outline:3px solid #005fcc;outline-offset:2px}\
+         </style></head><body><main><h1>Contract origins</h1>",
+    );
+    html.push_str(
+        "<p>These are the locally verified contract bundles and the app access this node remembers. \
+         Public rendering needs no permission; a privileged app session needs a launch ticket issued \
+         by the trusted local launcher.</p>",
+    );
+    html.push_str(&format!(
+        "<p>Pending launch tickets (node-wide): <strong>{}</strong>. \
+         Remembered grants (node-wide): <strong>{}</strong>.</p>",
+        security.tickets.len(),
+        security.grants.len(),
+    ));
+
+    if snapshots.is_empty() {
+        html.push_str("<p>No verified contract bundles are recorded yet.</p>");
+    } else {
+        html.push_str(
+            "<form method=\"post\" action=\"/permission/contract-origins/revoke\">\
+             <input type=\"hidden\" name=\"nonce\" value=\"",
+        );
+        html.push_str(&nonce);
+        html.push_str(
+            "\"><input type=\"hidden\" name=\"all\" value=\"yes\">\
+             <button type=\"submit\">Revoke all app access</button></form>",
+        );
+    }
+
+    for snapshot in snapshots {
+        let app = snapshot.contract.encode();
+        let app_html = html_escape(&app);
+        let digest_hex = snapshot.digest.to_hex();
+        let digest_short: String = digest_hex.chars().take(16).collect();
+        let digest_html = html_escape(&digest_short);
+        let sessions = security
+            .sessions
+            .active_count_for_app(profile, &snapshot.contract);
+        let pending = security
+            .sessions
+            .pending_count_for_app(profile, &snapshot.contract);
+        let epoch = security.grants.epoch(profile, &snapshot.contract);
+        let grants = security.grants.records_for_app(profile, &snapshot.contract);
+
+        html.push_str("<section class=\"app\"><h2>App <code>");
+        html.push_str(&app_html);
+        html.push_str("</code></h2><p>Revision digest: <code>");
+        html.push_str(&digest_html);
+        html.push_str("</code> (short)</p><p>Manifest: ");
+
+        match &snapshot.manifest {
+            ParsedManifest::Valid(manifest) => {
+                if manifest.is_public_only() {
+                    html.push_str("valid, public rendering only (no privileged scopes requested).");
+                } else {
+                    html.push_str("valid. Requested scopes:<ul>");
+                    for entry in manifest.entries() {
+                        // `reason` is escaped and truncated by the manifest
+                        // parser via `sanitize_display`; do not double-escape.
+                        html.push_str("<li><code>");
+                        html.push_str(&html_escape(entry.scope.as_manifest_op()));
+                        html.push_str("</code> on <code>");
+                        html.push_str(&html_escape(&entry.target.encode()));
+                        html.push_str("</code>");
+                        if let Some(reason) = &entry.reason {
+                            html.push_str(" &mdash; ");
+                            html.push_str(reason);
+                        }
+                        html.push_str("</li>");
+                    }
+                    html.push_str("</ul>");
+                }
+            }
+            ParsedManifest::Absent => {
+                html.push_str("absent. Public rendering only; privileged launch is disabled.");
+            }
+            ParsedManifest::Malformed(err) => {
+                html.push_str("malformed. Privileged launch is disabled. Diagnostic: <code>");
+                html.push_str(&super::contract_security::sanitize_display(
+                    &err.to_string(),
+                    240,
+                ));
+                html.push_str("</code>");
+            }
+        }
+
+        html.push_str(&format!(
+            "</p><p>Active sessions: <strong>{sessions}</strong>. \
+             Pending upgrades: <strong>{pending}</strong>. \
+             Grant epoch: <strong>{epoch}</strong>.</p><p>Remembered grants: <strong>{}</strong>",
+            grants.len()
+        ));
+        if !grants.is_empty() {
+            html.push_str("<ul>");
+            for record in &grants {
+                let decision = match record.decision {
+                    GrantDecision::Allow => "Allowed",
+                    GrantDecision::Deny => "Denied",
+                };
+                html.push_str("<li>");
+                html.push_str(decision);
+                html.push_str(" <code>");
+                html.push_str(&html_escape(record.operation.as_manifest_op()));
+                html.push_str("</code> on <code>");
+                html.push_str(&html_escape(&record.canonical_resource));
+                html.push_str(&format!("</code> (generation {})</li>", record.generation));
+            }
+            html.push_str("</ul>");
+        } else {
+            html.push_str(" (none remembered for this revision)");
+        }
+        html.push_str("</p>");
+
+        html.push_str(
+            "<form method=\"post\" action=\"/permission/contract-origins/revoke\">\
+             <input type=\"hidden\" name=\"nonce\" value=\"",
+        );
+        html.push_str(&nonce);
+        html.push_str("\"><input type=\"hidden\" name=\"app\" value=\"");
+        html.push_str(&app_html);
+        html.push_str("\"><button type=\"submit\" aria-label=\"Revoke access for app ");
+        html.push_str(&html_escape(&digest_short));
+        html.push_str("\">Revoke app access</button></form>");
+
+        html.push_str(
+            "<form method=\"post\" action=\"/permission/contract-origins/clear-data\">\
+             <input type=\"hidden\" name=\"nonce\" value=\"",
+        );
+        html.push_str(&nonce);
+        html.push_str("\"><input type=\"hidden\" name=\"app\" value=\"");
+        html.push_str(&app_html);
+        html.push_str(
+            "\"><button type=\"submit\" aria-label=\"Show browser data cleanup steps for app ",
+        );
+        html.push_str(&html_escape(&digest_short));
+        html.push_str("\">Browser data cleanup steps</button></form>");
+        html.push_str("</section>");
+    }
+
+    html.push_str(
+        "<section><h2>Clearing browser site data</h2>\
+         <p>Revoking access here changes node decisions and closes node sessions and tickets, but it does \
+         <strong>not</strong> erase data stored by the browser under the contract's own origin \
+         (<code>http://&lt;app-id&gt;.localhost:&lt;port&gt;</code>). A <code>Clear-Site-Data</code> \
+         response header sent by this node would clear only the node's own origin, not the contract \
+         origin, so Freenet does not claim browser cleanup by sending one.</p>\
+         <p>To clear an app's browser data: revoke its access above, close all of its tabs, then use the \
+         browser's site-data settings for the contract origin and remove its cookies, local storage, \
+         IndexedDB, cache storage and service workers. A new bundle revision shares the same hostname, so \
+         previously stored data can remain until it is cleared in the browser or a fresh browser profile \
+         is used.</p></section>",
+    );
+    html.push_str("</main></body></html>");
+    html
+}
+
+async fn permission_revoke(
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    security: Option<Extension<Arc<SecurityCore>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(refusal) = local_gate(connect_info.as_ref(), &headers) {
+        return refusal;
+    }
+    if !origin_is_this_node(&headers) {
+        return html_refuse(StatusCode::FORBIDDEN, "origin mismatch");
+    }
+    if !is_form_content_type(&headers) {
+        return html_refuse(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected a form submission",
+        );
+    }
+    let Some(fields) = parse_form(&body) else {
+        return html_refuse(StatusCode::BAD_REQUEST, "invalid form");
+    };
+    let Some(nonce) = fields.get("nonce") else {
+        return html_refuse(StatusCode::FORBIDDEN, "missing form token");
+    };
+    if !consume_nonce(nonce) {
+        return html_refuse(
+            StatusCode::FORBIDDEN,
+            "invalid or expired form token; reload the page and try again",
+        );
+    }
+    let Some(Extension(security)) = security else {
+        return html_refuse(StatusCode::SERVICE_UNAVAILABLE, "node is not ready");
+    };
+    let profile = local_profile_id();
+    let summary = if fields.get("all").is_some() {
+        let report = security.revoke_profile(&profile);
+        format!(
+            "Revocation applied to all remembered apps. Active sessions invalidated: {}. \
+             Unused launch tickets invalidated: {}. Remembered grants removed: {}.",
+            report.sessions.len(),
+            report.tickets.len(),
+            report.affected_grants.len()
+        )
+    } else {
+        let Some(app) = fields.get("app").and_then(|raw| parse_app(raw)) else {
+            return html_refuse(StatusCode::BAD_REQUEST, "invalid app");
+        };
+        let report = security.revoke_app(&profile, &app);
+        format!(
+            "Revocation applied. Active sessions invalidated: {}. \
+             Unused launch tickets invalidated: {}. Remembered grants removed: {}. \
+             New grant epoch: {}.",
+            report.sessions.len(),
+            report.tickets.len(),
+            report.affected_grants.len(),
+            report.epoch
+        )
+    };
+    html_response(
+        StatusCode::OK,
+        format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+             <title>Freenet Permission Center</title><style>\
+             button:focus-visible,a:focus-visible{{outline:3px solid #005fcc;outline-offset:2px}}\
+             </style></head><body><main><h1>Revocation processed</h1>\
+             <p>{}</p><p>Revocation takes effect for new operations; data already sent or committed \
+             cannot be recalled.</p><p><a href=\"/permission/contract-origins\">Back to contract origins</a></p>\
+             </main></body></html>",
+            html_escape(&summary)
+        ),
+    )
+}
+
+async fn permission_clear_data(
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(refusal) = local_gate(connect_info.as_ref(), &headers) {
+        return refusal;
+    }
+    if !origin_is_this_node(&headers) {
+        return html_refuse(StatusCode::FORBIDDEN, "origin mismatch");
+    }
+    if !is_form_content_type(&headers) {
+        return html_refuse(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected a form submission",
+        );
+    }
+    let Some(fields) = parse_form(&body) else {
+        return html_refuse(StatusCode::BAD_REQUEST, "invalid form");
+    };
+    let Some(nonce) = fields.get("nonce") else {
+        return html_refuse(StatusCode::FORBIDDEN, "missing form token");
+    };
+    if !consume_nonce(nonce) {
+        return html_refuse(
+            StatusCode::FORBIDDEN,
+            "invalid or expired form token; reload the page and try again",
+        );
+    }
+    let Some(app) = fields.get("app").and_then(|raw| parse_app(raw)) else {
+        return html_refuse(StatusCode::BAD_REQUEST, "invalid app");
+    };
+    let port = loopback_host_port(&headers).unwrap_or(80);
+    let origin = ValidatedOrigin::for_contract(&app, port).canonical_form();
+    let app_html = html_escape(&app.encode());
+    let origin_html = html_escape(&origin);
+    html_response(
+        StatusCode::OK,
+        format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+             <title>Freenet browser data cleanup</title><style>\
+             button:focus-visible,a:focus-visible{{outline:3px solid #005fcc;outline-offset:2px}}\
+             </style></head><body><main><h1>Browser data cleanup</h1>\
+             <p>App: <code>{app_html}</code><br>Contract origin: <code>{origin_html}</code></p>\
+             <p><strong>Status: pending manual action. Nothing was deleted automatically.</strong></p>\
+             <p>This node did not send <code>Clear-Site-Data</code> and did not erase browser data. \
+             That response header would only clear the node's own origin, not the contract origin.</p>\
+             <ol><li>Revoke the app's access on the <a href=\"/permission/contract-origins\">Contract origins</a> \
+             page if you have not already done so.</li>\
+             <li>Close every open tab of this app.</li>\
+             <li>In your browser's site-data settings, remove cookies, local storage, IndexedDB, \
+             cache storage and service workers for <code>{origin_html}</code>.</li>\
+             <li>Reopen the app only if you intend to grant fresh access.</li></ol>\
+             <p>This is a node-owned confirmation of manual steps, not proof that the browser deleted \
+             anything. Data stored under the shared contract hostname can persist across bundle revisions \
+             until the browser clears it or a separate browser profile is used.</p></main></body></html>"
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::contract_security::{BundleDigest, GrantRecord, ManifestError, Scope};
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tower::ServiceExt;
+
+    const HOST: &str = "127.0.0.1:7509";
+    const SELF_ORIGIN: &str = "http://127.0.0.1:7509";
+
+    fn app_id() -> ContractInstanceId {
+        ContractInstanceId::new([7u8; 32])
+    }
+
+    fn digest() -> BundleDigest {
+        BundleDigest::new([9u8; 32])
+    }
+
+    fn valid_manifest(app: &ContractInstanceId) -> ParsedManifest {
+        ParsedManifest::from_optional_bytes(
+            Some(
+                br#"{"version":1,"requests":[
+                    {"op":"contract.read","target":"self","reason":"Read the app <script>alert(1)</script>"}
+                ]}"#,
+            ),
+            app,
+        )
+    }
+
+    fn loopback() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000)
+    }
+
+    fn router_with(
+        security: Arc<SecurityCore>,
+        registry: Arc<RevisionRegistry>,
+        peer: SocketAddr,
+        hosted: bool,
+    ) -> Router {
+        routes()
+            .layer(Extension(security))
+            .layer(Extension(registry))
+            .layer(Extension(ConnectInfo(peer)))
+            .layer(Extension(HostedMode(hosted)))
+    }
+
+    fn router(security: Arc<SecurityCore>, registry: Arc<RevisionRegistry>) -> Router {
+        router_with(security, registry, loopback(), false)
+    }
+
+    fn populated() -> (Arc<SecurityCore>, Arc<RevisionRegistry>) {
+        let security = Arc::new(SecurityCore::new());
+        let registry = Arc::new(RevisionRegistry::new());
+        registry.record(app_id(), digest(), valid_manifest(&app_id()));
+        (security, registry)
+    }
+
+    fn ticket_req() -> Request<Body> {
+        Request::post("/v1/contract-security/tickets")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "app": app_id().encode() }).to_string(),
+            ))
+            .unwrap()
+    }
+
+    async fn send(router: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )
+    }
+
+    fn form_req(path: &str, body: String, origin: Option<&str>) -> Request<Body> {
+        let mut builder = Request::post(path)
+            .header("host", HOST)
+            .header("content-type", "application/x-www-form-urlencoded");
+        if let Some(origin) = origin {
+            builder = builder.header("origin", origin);
+        }
+        builder.body(Body::from(body)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn ticket_gate_rejects_browser_origin_and_non_json() {
+        let (security, registry) = populated();
+        let router = router(security, registry);
+
+        let with_origin = Request::post("/v1/contract-security/tickets")
+            .header("host", HOST)
+            .header("origin", SELF_ORIGIN)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "app": app_id().encode() }).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(send(&router, with_origin).await.0, StatusCode::FORBIDDEN);
+
+        let with_fetch = Request::post("/v1/contract-security/tickets")
+            .header("host", HOST)
+            .header("sec-fetch-site", "same-origin")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "app": app_id().encode() }).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(send(&router, with_fetch).await.0, StatusCode::FORBIDDEN);
+
+        let non_json = Request::post("/v1/contract-security/tickets")
+            .header("host", HOST)
+            .header("content-type", "text/plain")
+            .body(Body::from(
+                serde_json::json!({ "app": app_id().encode() }).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            send(&router, non_json).await.0,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+
+        let forwarded = Request::post("/v1/contract-security/tickets")
+            .header("host", HOST)
+            .header("x-forwarded-for", "127.0.0.1")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "app": app_id().encode() }).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(send(&router, forwarded).await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn ticket_gate_rejects_non_loopback_and_hosted() {
+        let (security, registry) = populated();
+        let lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)), 40000);
+        let lan_router = router_with(security.clone(), registry.clone(), lan, false);
+        assert_eq!(
+            send(&lan_router, ticket_req()).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        let hosted_router = router_with(security, registry, loopback(), true);
+        assert_eq!(
+            send(&hosted_router, ticket_req()).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn ticket_requires_valid_manifest_and_returns_expected_shape() {
+        let (security, registry) = populated();
+        let router = router(security.clone(), registry.clone());
+
+        let (status, headers, body) = send(&router, ticket_req()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["app"], app_id().encode());
+        assert_eq!(json["revision"], digest().to_hex());
+        assert_eq!(json["expires_in_secs"], 30);
+        let ticket = json["ticket"].as_str().unwrap();
+        assert_eq!(ticket.len(), 43);
+
+        // The issued ticket binds to the local profile, app, revision, origin
+        // port from Host, epoch and WS audience.
+        let expected = Principal::new(
+            local_profile_id(),
+            app_id(),
+            digest(),
+            ValidatedOrigin::for_contract(&app_id(), 7509),
+            0,
+        );
+        let session = security
+            .exchange_ticket(ticket, &expected, WS_TICKET_AUDIENCE, Instant::now())
+            .expect("ticket exchanges for the bound principal");
+        assert_eq!(session.principal(), &expected);
+
+        // Absent and malformed manifests refuse privileged launch.
+        let absent_registry = Arc::new(RevisionRegistry::new());
+        absent_registry.record(
+            app_id(),
+            digest(),
+            ParsedManifest::from_optional_bytes(None, &app_id()),
+        );
+        let absent_router = router(security.clone(), absent_registry);
+        assert_eq!(
+            send(&absent_router, ticket_req()).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        let malformed_registry = Arc::new(RevisionRegistry::new());
+        malformed_registry.record(
+            app_id(),
+            digest(),
+            ParsedManifest::from_optional_bytes(Some(b"{"), &app_id()),
+        );
+        let malformed_router = router(security.clone(), malformed_registry);
+        assert_eq!(
+            send(&malformed_router, ticket_req()).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // No verified revision recorded at all.
+        let empty_router = router(security, Arc::new(RevisionRegistry::new()));
+        assert_eq!(
+            send(&empty_router, ticket_req()).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn native_revoke_bumps_epoch_and_invalidates_sessions_and_tickets() {
+        let (security, registry) = populated();
+        let router = router(security.clone(), registry);
+
+        let (_, _, body) = send(&router, ticket_req()).await;
+        let ticket = serde_json::from_str::<serde_json::Value>(&body).unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let revoke = Request::post("/v1/contract-security/revoke")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "app": app_id().encode() }).to_string(),
+            ))
+            .unwrap();
+        let (status, _, body) = send(&router, revoke).await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["epoch"], 1);
+        assert_eq!(json["tickets_invalidated"], 1);
+        assert_eq!(json["sessions_invalidated"], 0);
+
+        let expected = Principal::new(
+            local_profile_id(),
+            app_id(),
+            digest(),
+            ValidatedOrigin::for_contract(&app_id(), 7509),
+            0,
+        );
+        assert!(
+            security
+                .exchange_ticket(&ticket, &expected, WS_TICKET_AUDIENCE, Instant::now())
+                .is_err(),
+            "revoked ticket must not exchange"
+        );
+    }
+
+    #[tokio::test]
+    async fn permission_center_lists_snapshot_and_escapes_untrusted_text() {
+        let (security, registry) = populated();
+        let now = Instant::now();
+        security
+            .grants
+            .set_decision(GrantRecord::new(
+                local_profile_id(),
+                app_id(),
+                digest(),
+                Scope::ContractRead,
+                "<img src=x onerror=alert(1)>",
+                GrantDecision::Allow,
+                now,
+                None,
+            ))
+            .unwrap();
+        let router = router(security.clone(), registry);
+
+        let req = Request::get("/permission/contract-origins")
+            .header("host", HOST)
+            .body(Body::empty())
+            .unwrap();
+        let (status, headers, body) = send(&router, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            headers.get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let csp = headers
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(csp.starts_with("default-src 'none';"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+
+        assert!(body.contains(&app_id().encode()));
+        assert!(body.contains(&digest().to_hex()[..16]));
+        assert!(body.contains("contract.read"));
+        assert!(body.contains("Read the app &lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!body.contains("<script>alert(1)</script>"));
+        assert!(!body.contains("<img src=x onerror=alert(1)>"));
+        assert!(body.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        assert!(body.contains("Clear-Site-Data"));
+        assert!(body.contains("Browser data cleanup steps"));
+        assert!(body.contains("Revoke app access"));
+        assert!(body.contains("Revoke all app access"));
+    }
+
+    #[tokio::test]
+    async fn permission_center_rejects_hosted_and_non_loopback() {
+        let (security, registry) = populated();
+        let req = || {
+            Request::get("/permission/contract-origins")
+                .header("host", HOST)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let hosted = router_with(security.clone(), registry.clone(), loopback(), true);
+        assert_eq!(send(&hosted, req()).await.0, StatusCode::FORBIDDEN);
+
+        let lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 40000);
+        let lan_router = router_with(security, registry, lan, false);
+        assert_eq!(send(&lan_router, req()).await.0, StatusCode::FORBIDDEN);
+    }
+
+    fn extract_nonce(body: &str) -> String {
+        let marker = "name=\"nonce\" value=\"";
+        let start = body.find(marker).expect("nonce field") + marker.len();
+        let end = body[start..].find('"').expect("nonce end") + start;
+        body[start..end].to_string()
+    }
+
+    #[tokio::test]
+    async fn revoke_form_requires_exact_origin_valid_nonce_and_is_single_use() {
+        let (security, registry) = populated();
+        let router = router(security.clone(), registry);
+        let now = Instant::now();
+        security
+            .grants
+            .remember(
+                local_profile_id(),
+                app_id(),
+                digest(),
+                Scope::ContractRead,
+                app_id().encode(),
+                now,
+                None,
+            )
+            .unwrap();
+
+        let page = Request::get("/permission/contract-origins")
+            .header("host", HOST)
+            .body(Body::empty())
+            .unwrap();
+        let (_, _, body) = send(&router, page).await;
+        let nonce = extract_nonce(&body);
+        let form = format!("nonce={nonce}&app={}", app_id().encode());
+
+        // Missing or mismatched Origin is refused before consuming the nonce.
+        assert_eq!(
+            send(
+                &router,
+                form_req("/permission/contract-origins/revoke", form.clone(), None)
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(
+                &router,
+                form_req(
+                    "/permission/contract-origins/revoke",
+                    form.clone(),
+                    Some("http://127.0.0.1:9999")
+                )
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Wrong nonce refused.
+        let bad = form_req(
+            "/permission/contract-origins/revoke",
+            format!("nonce=wrong&app={}", app_id().encode()),
+            Some(SELF_ORIGIN),
+        );
+        assert_eq!(send(&router, bad).await.0, StatusCode::FORBIDDEN);
+
+        // Valid submission revokes once.
+        let ok = form_req(
+            "/permission/contract-origins/revoke",
+            form.clone(),
+            Some(SELF_ORIGIN),
+        );
+        let (status, _, body) = send(&router, ok).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Revocation processed"));
+        assert_eq!(security.grants.epoch(&local_profile_id(), &app_id()), 1);
+        assert!(security.grants.is_empty());
+
+        // Replaying the consumed nonce fails.
+        let replay = form_req(
+            "/permission/contract-origins/revoke",
+            form,
+            Some(SELF_ORIGIN),
+        );
+        assert_eq!(send(&router, replay).await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn clear_data_returns_manual_instructions_without_clear_site_data_header() {
+        let (security, registry) = populated();
+        let router = router(security, registry);
+        let page = Request::get("/permission/contract-origins")
+            .header("host", HOST)
+            .body(Body::empty())
+            .unwrap();
+        let (_, _, body) = send(&router, page).await;
+        let nonce = extract_nonce(&body);
+        let form = format!("nonce={nonce}&app={}", app_id().encode());
+        let (status, headers, body) = send(
+            &router,
+            form_req(
+                "/permission/contract-origins/clear-data",
+                form,
+                Some(SELF_ORIGIN),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get("clear-site-data").is_none());
+        assert!(body.contains("pending manual action"));
+        assert!(body.contains("Nothing was deleted automatically"));
+        assert!(body.contains(&app_id().encode()));
+        assert!(body.contains("http://"));
+        assert!(body.contains(".localhost:7509"));
+    }
+
+    #[test]
+    fn malformed_manifest_diagnostic_is_escaped() {
+        let err = ManifestError::MalformedEntry("<script>".into());
+        let rendered = super::super::contract_security::sanitize_display(&err.to_string(), 240);
+        assert!(!rendered.contains("<script>"));
+        assert!(rendered.contains("&lt;script&gt;"));
+    }
+
+    #[tokio::test]
+    async fn native_gate_rejects_origin_on_revoke_too() {
+        let (security, registry) = populated();
+        let router = router(security, registry);
+        let req = Request::post("/v1/contract-security/revoke")
+            .header("host", HOST)
+            .header("origin", SELF_ORIGIN)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "app": app_id().encode() }).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(send(&router, req).await.0, StatusCode::FORBIDDEN);
+    }
+}

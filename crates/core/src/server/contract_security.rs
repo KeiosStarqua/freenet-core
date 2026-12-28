@@ -24,6 +24,12 @@ mod sessions;
 mod tickets;
 mod types;
 
+// New security subsystems (declared here so parallel implementation agents can
+// add files without touching other modules; wired into the node in server.rs).
+pub mod external_fetch;
+pub mod managed_browser;
+pub mod revision;
+
 #[cfg(test)]
 mod tests;
 
@@ -64,6 +70,16 @@ pub use types::{
 };
 
 use types::DenialReason as Reason;
+
+/// Protocol audience bound into contract-origin launch tickets. The launcher
+/// and the WebSocket ticket exchange must agree on this value.
+pub const WS_TICKET_AUDIENCE: &str = "freenet-contract-ws-v1";
+
+/// Local single-user profile id used for contract-origin grants until
+/// multi-profile support exists.
+pub fn local_profile_id() -> ProfileId {
+    ProfileId::new("local")
+}
 
 /// Result of revoking one app: epoch, invalidated sessions/tickets and grants.
 #[derive(Clone, Debug, PartialEq, Eq)]

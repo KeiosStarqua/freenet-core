@@ -49,6 +49,7 @@ use super::{
     ApiVersion, ClientConnection, HostCallbackResult,
     app_packaging::{WebApp, WebContractError},
     client_api::HttpClientApiRequest,
+    contract_security::revision::{self, RevisionRegistry},
     errors::WebSocketApiError,
 };
 use tracing::{debug, instrument};
@@ -757,6 +758,9 @@ pub(crate) struct WebappCache {
     /// its gateway fetches register (`util::get_progress`). Filled when the node
     /// wires its `OpManager` into the server, shared with `HttpClientApi`.
     node_key: Arc<std::sync::OnceLock<crate::util::get_progress::NodeKey>>,
+    /// Verified bundle revision and parsed manifest per contract. Shared with
+    /// clones of this cache (one per server) and updated on unpack/eviction.
+    revision_registry: Arc<RevisionRegistry>,
 }
 
 impl WebappCache {
@@ -824,7 +828,13 @@ impl WebappCache {
             negative_unpack_cache: Arc::new(
                 parking_lot::Mutex::new(UnpackNegativeCache::default()),
             ),
+            revision_registry: Arc::new(RevisionRegistry::new()),
         }
+    }
+
+    /// Handle to the shared revision/manifest registry for this cache.
+    pub(crate) fn revision_registry(&self) -> Arc<RevisionRegistry> {
+        self.revision_registry.clone()
     }
 
     /// Claim one of this node's speculative-fetch permits, waiting at most
@@ -1212,6 +1222,7 @@ async fn enforce_webapp_cache_budget(
                 // live timer would serve 404s from the now-empty directory
                 // until the TTL expired.
                 CONTRACT_CACHE_REFRESH.remove(&entry.instance_id);
+                cache.revision_registry.remove(&entry.instance_id);
                 true
             }
             Err(err) => {
@@ -1762,6 +1773,59 @@ async fn refresh_cache_if_due(
     // The fetch populated the entry, so it now exists and is about to be read.
     note_cache_access(cache, instance_id).await;
     Ok(())
+}
+
+/// Ensure the revision registry has a digest for `instance_id` when its bundle
+/// directory exists, computing it on demand (e.g. after a restart or for a
+/// cache entry seeded outside `unpack_if_stale`). Clears the entry when the
+/// bundle is absent. The registry fast path avoids touching disk on every
+/// request; `unpack_if_stale` refreshes the record whenever it rewrites a
+/// bundle.
+async fn ensure_revision_recorded(
+    cache: &WebappCache,
+    instance_id: ContractInstanceId,
+) -> Option<crate::server::contract_security::BundleDigest> {
+    if let Some(digest) = cache.revision_registry.current_digest(&instance_id) {
+        return Some(digest);
+    }
+    // Serialize with an in-flight unpack for this contract so the digest is not
+    // computed over a partially rewritten directory.
+    let guard = acquire_cache_lock(&instance_id).await;
+    if let Some(digest) = cache.revision_registry.current_digest(&instance_id) {
+        drop(guard);
+        prune_idle_cache_lock(&instance_id);
+        return Some(digest);
+    }
+    let dir = cache.entry_dir(&instance_id);
+    let result =
+        tokio::task::spawn_blocking(move || revision::revision_for_bundle(&instance_id, &dir))
+            .await;
+    let digest = match result {
+        Ok(Ok((digest, manifest))) => {
+            cache
+                .revision_registry
+                .record(instance_id, digest, manifest);
+            Some(digest)
+        }
+        Ok(Err(err)) => {
+            cache.revision_registry.remove(&instance_id);
+            debug!(
+                contract = %instance_id,
+                "webapp cache: could not compute bundle revision: {err}"
+            );
+            None
+        }
+        Err(err) => {
+            debug!(
+                contract = %instance_id,
+                "webapp cache: bundle revision task failed: {err}"
+            );
+            None
+        }
+    };
+    drop(guard);
+    prune_idle_cache_lock(&instance_id);
+    digest
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2595,8 +2659,12 @@ async fn unpack_if_stale(
     let hash_path_owned = hash_path.clone();
     let unpack_slots = cache.unpacks.clone();
     let negative_cache = cache.negative_unpack_cache.clone();
+    let revision_registry = cache.revision_registry.clone();
     crate::config::GlobalExecutor::spawn(async move {
         let _guard = _guard;
+        // Drop any previous revision before the directory is rewritten so a
+        // concurrent serve cannot bind to a stale digest.
+        revision_registry.remove(&instance_id);
         // Queue for a node-wide unpack slot, held until the unpack finishes.
         // Acquired inside the detached task so that dropping the caller cannot
         // release it while the blocking unpack is still writing. The semaphore
@@ -2701,6 +2769,33 @@ async fn unpack_if_stale(
 
         // Evict any prior negative cache entry now that a valid state unpacked.
         negative_cache.lock().remove(&instance_id);
+
+        // Record the verified bundle's revision and manifest while still under
+        // the per-contract cache lock, so it matches the tree just unpacked.
+        let revision_path = path.clone();
+        let revision = tokio::task::spawn_blocking(move || {
+            revision::revision_for_bundle(&instance_id, &revision_path)
+        })
+        .await;
+        match revision {
+            Ok(Ok((digest, manifest))) => {
+                revision_registry.record(instance_id, digest, manifest);
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    contract = %contract_owned.key(),
+                    "webapp cache: could not compute bundle revision: {err}"
+                );
+                revision_registry.remove(&instance_id);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    contract = %contract_owned.key(),
+                    "webapp cache: bundle revision task failed: {err}"
+                );
+                revision_registry.remove(&instance_id);
+            }
+        }
 
         Ok::<(), WebSocketApiError>(())
     })
@@ -2934,6 +3029,7 @@ pub(super) async fn variable_content(
     refresh_cache_if_due(instance_id, &request_sender, cache)
         .await
         .map_err(Box::new)?;
+    ensure_revision_recorded(cache, instance_id).await;
 
     // Resolve the relative path UNDER the contract's cache dir with a
     // traversal guard. do NOT remove — this is the containment check that
@@ -3612,8 +3708,10 @@ pub(super) async fn serve_contract_origin_document(
     CONTRACT_CACHE_REFRESH.insert(instance_id, Instant::now());
     let path = cache.entry_dir(&instance_id);
     if !path.exists() {
+        cache.revision_registry.remove(&instance_id);
         return Ok(asset_not_found_response());
     }
+    ensure_revision_recorded(cache, instance_id).await;
     contract_html_body(
         &path,
         &key,
@@ -4156,6 +4254,7 @@ mod tests {
         CONTRACT_CACHE_REFRESH.remove(instance_id);
         CONTRACT_REFRESH_LOCKS.remove(instance_id);
         test_webapp_cache().clear_negative_unpack(instance_id);
+        test_webapp_cache().revision_registry().remove(instance_id);
     }
 
     // =========================================================================
@@ -4194,6 +4293,7 @@ mod tests {
             negative_unpack_cache: Arc::new(
                 parking_lot::Mutex::new(UnpackNegativeCache::default()),
             ),
+            revision_registry: Arc::new(RevisionRegistry::new()),
         }
     }
 
@@ -4263,6 +4363,15 @@ mod tests {
     /// `unpack_if_stale` performs a genuine extraction instead of taking its
     /// matching-hash early return. `seed` distinguishes contract keys.
     fn webapp_contract_and_state(seed: &[u8]) -> (ContractContainer, WrappedState) {
+        webapp_contract_and_state_with_manifest(seed, None)
+    }
+
+    /// Like [`webapp_contract_and_state`], optionally adding the contract
+    /// manifest file to the packed archive.
+    fn webapp_contract_and_state_with_manifest(
+        seed: &[u8],
+        manifest: Option<&[u8]>,
+    ) -> (ContractContainer, WrappedState) {
         let mut archive = tar::Builder::new(std::io::Cursor::new(Vec::new()));
         let body: &[u8] = b"<html><body>hello</body></html>";
         let mut header = tar::Header::new_gnu();
@@ -4272,6 +4381,15 @@ mod tests {
         archive
             .append_data(&mut header, "index.html", body)
             .expect("append to archive");
+        if let Some(manifest) = manifest {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(manifest.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            archive
+                .append_data(&mut header, revision::MANIFEST_FILE_NAME, manifest)
+                .expect("append manifest to archive");
+        }
         let packed = WebApp::from_data(Vec::new(), archive)
             .expect("build web app")
             .pack()
@@ -6506,6 +6624,133 @@ mod tests {
 
         // Clean up last so a failed assertion above doesn't leave residue
         // that flips the next run's cold-cache check into warm-cache state.
+        clear_cache(&instance_id).await;
+    }
+
+    /// Unpacking a fixture bundle records its digest and manifest state for
+    /// absent, valid and malformed manifests.
+    #[tokio::test]
+    async fn unpack_records_revision_and_manifest_for_fixture() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let webapp_cache = cache(root.path(), u64::MAX);
+
+        let absent = webapp_contract_and_state_with_manifest(&[0xa1], None);
+        let absent_id = *absent.0.key().id();
+        unpack_if_stale(&absent.0, absent.1.as_ref(), &webapp_cache)
+            .await
+            .expect("unpack absent-manifest fixture");
+        let (absent_digest, _) =
+            revision::revision_for_bundle(&absent_id, &webapp_cache.entry_dir(&absent_id))
+                .expect("compute absent manifest revision");
+        assert_eq!(
+            webapp_cache.revision_registry().current_digest(&absent_id),
+            Some(absent_digest)
+        );
+        assert_eq!(
+            webapp_cache.revision_registry().manifest(&absent_id),
+            Some(super::super::contract_security::ParsedManifest::Absent)
+        );
+
+        let valid_manifest =
+            br#"{"version":1,"requests":[{"op":"contract.read","target":"self"}]}"#;
+        let valid = webapp_contract_and_state_with_manifest(&[0xa2], Some(&valid_manifest[..]));
+        let valid_id = *valid.0.key().id();
+        unpack_if_stale(&valid.0, valid.1.as_ref(), &webapp_cache)
+            .await
+            .expect("unpack valid-manifest fixture");
+        let (valid_digest, valid_parsed) =
+            revision::revision_for_bundle(&valid_id, &webapp_cache.entry_dir(&valid_id))
+                .expect("compute valid manifest revision");
+        assert_eq!(
+            webapp_cache.revision_registry().current_digest(&valid_id),
+            Some(valid_digest)
+        );
+        assert!(matches!(
+            webapp_cache.revision_registry().manifest(&valid_id),
+            Some(super::super::contract_security::ParsedManifest::Valid(_))
+        ));
+        assert_eq!(
+            webapp_cache.revision_registry().manifest(&valid_id),
+            Some(valid_parsed)
+        );
+        assert_ne!(absent_digest, valid_digest);
+
+        let malformed = webapp_contract_and_state_with_manifest(&[0xa3], Some(&b"{not json"[..]));
+        let malformed_id = *malformed.0.key().id();
+        unpack_if_stale(&malformed.0, malformed.1.as_ref(), &webapp_cache)
+            .await
+            .expect("unpack malformed-manifest fixture");
+        assert!(
+            webapp_cache
+                .revision_registry()
+                .current_digest(&malformed_id)
+                .is_some()
+        );
+        assert!(matches!(
+            webapp_cache.revision_registry().manifest(&malformed_id),
+            Some(super::super::contract_security::ParsedManifest::Malformed(
+                _
+            ))
+        ));
+    }
+
+    /// Serving an asset recomputes and records the revision when the registry
+    /// is empty (e.g. after a node restart with a warm on-disk cache).
+    #[tokio::test]
+    async fn variable_content_records_revision_for_warm_unpacked_bundle() {
+        let manifest = br#"{"version":1,"requests":[{"contract.read":"ignored"}]}"#;
+        let (contract, state) =
+            webapp_contract_and_state_with_manifest(&[0xa4], Some(&manifest[..]));
+        let instance_id = *contract.key().id();
+        let key = instance_id.to_string();
+        clear_cache(&instance_id).await;
+
+        unpack_if_stale(&contract, state.as_ref(), &test_webapp_cache())
+            .await
+            .expect("unpack fixture");
+        // Simulate a fresh registry on an already-warm disk cache.
+        test_webapp_cache().revision_registry().remove(&instance_id);
+        CONTRACT_CACHE_REFRESH.insert(instance_id, Instant::now());
+
+        let (sender, _rx) = request_channel();
+        let response = variable_content(
+            key.clone(),
+            format!("/v1/contract/web/{key}/index.html"),
+            ApiVersion::V1,
+            sender,
+            &test_webapp_cache(),
+        )
+        .await
+        .expect("serve unpacked asset")
+        .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let (expected_digest, expected_manifest) = revision::revision_for_bundle(
+            &instance_id,
+            &test_webapp_cache().entry_dir(&instance_id),
+        )
+        .expect("compute expected revision");
+        assert_eq!(
+            test_webapp_cache()
+                .revision_registry()
+                .current_digest(&instance_id),
+            Some(expected_digest)
+        );
+        assert!(matches!(
+            test_webapp_cache()
+                .revision_registry()
+                .manifest(&instance_id),
+            Some(super::super::contract_security::ParsedManifest::Malformed(
+                _
+            ))
+        ));
+        assert_eq!(
+            test_webapp_cache()
+                .revision_registry()
+                .manifest(&instance_id),
+            Some(expected_manifest)
+        );
+
         clear_cache(&instance_id).await;
     }
 

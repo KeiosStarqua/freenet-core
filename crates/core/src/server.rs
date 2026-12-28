@@ -10,6 +10,7 @@ pub(crate) mod app_packaging;
 pub(crate) mod client_api;
 pub(crate) mod contract_origins;
 pub(crate) mod contract_security;
+pub(crate) mod contract_security_routes;
 pub(crate) mod custom_domains;
 pub(crate) mod errors;
 mod home_page;
@@ -855,6 +856,11 @@ async fn serve_client_api_in_impl(
     );
     let (ws_proxy, ws_router) =
         WebSocketProxy::create_router_with_origin_contracts(gw_router, origin_contracts);
+    // Contract-origin security state shared by the HTTP routes (ticket issuance,
+    // Permission Center), the WebSocket auth/authorization path and the
+    // revision registry that the webapp cache records into.
+    let security_core = Arc::new(contract_security::SecurityCore::new());
+    let revision_registry = gw.revision_registry();
 
     let mut allowed_hosts = AllowedHosts::new(build_allowed_hosts(
         config.address,
@@ -946,7 +952,9 @@ async fn serve_client_api_in_impl(
         .layer(Extension(hosted_mode))
         .layer(Extension(op_rate_limiter))
         .layer(Extension(activity_secrets_dir))
-        .layer(Extension(allowed_hosts));
+        .layer(Extension(allowed_hosts))
+        .layer(Extension(security_core))
+        .layer(Extension(revision_registry));
     // Active-user cap (#5773): installed only on a hosted node with the cap
     // on. Absent, the shell is always served and every connection admitted,
     // which is the single-user node's behaviour.

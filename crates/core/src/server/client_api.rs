@@ -20,7 +20,8 @@ use crate::server::HostCallbackResult;
 
 use super::{
     ApiVersion, AuthToken, ClientConnection, contract_origins::ContractOriginRequest,
-    errors::WebSocketApiError, home_page, path_handlers,
+    contract_security::revision::RevisionRegistry, errors::WebSocketApiError, home_page,
+    path_handlers,
 };
 
 /// Content-Security-Policy served with the shell (outer) page of any Freenet
@@ -528,6 +529,9 @@ pub struct HttpClientApi {
     /// gateway's fetches and the node's GET driver name the same node when they
     /// share a progress cell (`util::get_progress`).
     webapp_node_key: Arc<std::sync::OnceLock<crate::util::get_progress::NodeKey>>,
+    /// Verified bundle revisions and manifests for the current cache. Shared
+    /// with the router and the WebSocket/launcher paths.
+    revision_registry: Arc<RevisionRegistry>,
     /// The cache the router's handlers use, for the test that checks the node
     /// and the gateway name the same node.
     #[cfg(test)]
@@ -600,6 +604,7 @@ impl HttpClientApi {
 
         let config = Config::new(localhost, webapp_cache_dir);
         let webapp_node_key = config.webapp_cache.node_key_handle();
+        let revision_registry = config.revision_registry.clone();
         #[cfg(test)]
         let webapp_cache_for_test = config.webapp_cache.clone();
 
@@ -689,7 +694,10 @@ impl HttpClientApi {
             .merge(permission_prompts::routes())
             // User-approved app grants for native clients (#5264).
             .merge(app_grants::routes())
+            // Trusted launcher tickets and the contract-origin Permission Center.
+            .merge(super::contract_security_routes::routes())
             .layer(Extension(app_grants.clone()))
+            .layer(Extension(revision_registry.clone()))
             .layer(Extension(origin_contracts.clone()))
             .layer(Extension(pending_prompts))
             .layer(Extension(export_op_manager.clone()))
@@ -704,6 +712,7 @@ impl HttpClientApi {
                 export_op_manager,
                 app_grants,
                 webapp_node_key,
+                revision_registry,
                 #[cfg(test)]
                 webapp_cache: webapp_cache_for_test,
             },
@@ -722,9 +731,15 @@ impl HttpClientApi {
     pub(crate) fn app_grants(&self) -> app_grants::AppGrantState {
         self.app_grants.clone()
     }
+
+    /// Verified bundle revision/manifest registry shared with the HTTP routes
+    /// and the WebSocket/launcher paths.
+    pub(crate) fn revision_registry(&self) -> Arc<RevisionRegistry> {
+        self.revision_registry.clone()
+    }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct Config {
     localhost: bool,
     /// This node's unpacked-webapp cache. Built once per server from
@@ -733,13 +748,29 @@ struct Config {
     /// per-request. Threaded rather than read from a global because the sweep
     /// DELETES — see [`path_handlers::WebappCache`].
     webapp_cache: path_handlers::WebappCache,
+    /// Verified bundle revisions/manifests, shared with the cache that records
+    /// them on unpack/eviction.
+    revision_registry: Arc<RevisionRegistry>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("localhost", &self.localhost)
+            .field("webapp_cache", &self.webapp_cache)
+            .field("revision_registry", &"<registry>")
+            .finish()
+    }
 }
 
 impl Config {
     fn new(localhost: bool, webapp_cache_dir: std::path::PathBuf) -> Self {
+        let webapp_cache = path_handlers::WebappCache::with_root(webapp_cache_dir);
+        let revision_registry = webapp_cache.revision_registry();
         Self {
             localhost,
-            webapp_cache: path_handlers::WebappCache::with_root(webapp_cache_dir),
+            webapp_cache,
+            revision_registry,
         }
     }
 
@@ -2773,11 +2804,12 @@ mod tests {
     fn localhost_config() -> Config {
         static TEST_CACHE_ROOT: std::sync::LazyLock<tempfile::TempDir> =
             std::sync::LazyLock::new(|| tempfile::tempdir().expect("test webapp cache root"));
+        let webapp_cache =
+            path_handlers::WebappCache::with_root(TEST_CACHE_ROOT.path().to_path_buf());
         Config {
             localhost: true,
-            webapp_cache: path_handlers::WebappCache::with_root(
-                TEST_CACHE_ROOT.path().to_path_buf(),
-            ),
+            revision_registry: webapp_cache.revision_registry(),
+            webapp_cache,
         }
     }
 

@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "requests": [
+    {"op": "contract.read", "target": "self"},
+    {"op": "contract.subscribe", "target": "self"},
+    {"op": "contract.update", "target": "self"}
+  ]
+}

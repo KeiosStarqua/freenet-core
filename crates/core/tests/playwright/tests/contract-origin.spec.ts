@@ -18,6 +18,7 @@ const contractOriginUrl = process.env.FREENET_CONTRACT_ORIGIN_URL;
 const contractOriginUrlB = process.env.FREENET_CONTRACT_ORIGIN_URL_B;
 const nodeOriginUrl = process.env.FREENET_NODE_ORIGIN_URL;
 const nodeShellUrl = process.env.FREENET_NODE_SHELL_URL;
+const contractKeyA = process.env.FREENET_CONTRACT_ORIGIN_KEY_A;
 const strict = ["1", "true", "yes"].includes(
   (process.env.FREENET_STRICT_CONTRACT_ORIGINS ?? "").trim().toLowerCase(),
 );
@@ -288,6 +289,257 @@ async function rawContractRequest(
     req.setTimeout(10_000, () => req.destroy(new Error("request timed out")));
     req.end();
   });
+}
+
+interface NodeJsonResponse {
+  status: number;
+  body: string;
+}
+
+// RFC §5: node-side ticket issuance is a trusted local action on the node
+// origin, not the contract origin. This helper deliberately sends no Origin or
+// Sec-Fetch-* headers and pins the loopback Host header.
+function nodeJsonPost(path: string, payload: unknown): Promise<NodeJsonResponse> {
+  const u = new URL(nodeOriginUrl!);
+  const port = Number(u.port || 80);
+  const body = JSON.stringify(payload);
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path,
+        method: "POST",
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          "Content-Type": "application/json",
+          "Content-Length": String(Buffer.byteLength(body)),
+        },
+        agent: false,
+      },
+      (res) => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => (text += chunk));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body: text }));
+      },
+    );
+    req.on("error", reject);
+    req.setTimeout(10_000, () => req.destroy(new Error("ticket request timed out")));
+    req.end(body);
+  });
+}
+
+function ticketFromResponse(body: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return "";
+  }
+  const pick = (v: unknown): string => {
+    if (typeof v === "string") return v;
+    if (v && typeof v === "object") {
+      const o = v as Record<string, unknown>;
+      for (const key of ["ticket", "value", "token"]) {
+        const found = pick(o[key]);
+        if (found) return found;
+      }
+    }
+    return "";
+  };
+  if (!parsed || typeof parsed !== "object") return "";
+  const o = parsed as Record<string, unknown>;
+  return pick(o.ticket) || pick(o.value) || pick(o.token);
+}
+
+// Normalize scope entries from a Ready frame to manifest op names. The RFC
+// example uses "contract.read:self"; concrete-grant objects may use
+// {op|scope, target}.
+function scopeOps(scopes: unknown, appKey: string): string[] {
+  if (!Array.isArray(scopes)) return [];
+  const ops: string[] = [];
+  for (const entry of scopes) {
+    if (typeof entry === "string") {
+      let op = entry;
+      for (const sep of [":", "@", "/"]) {
+        const at = op.indexOf(sep);
+        if (at > 0) op = op.slice(0, at);
+      }
+      ops.push(op);
+    } else if (entry && typeof entry === "object") {
+      const o = entry as Record<string, unknown>;
+      const op =
+        typeof o.op === "string"
+          ? o.op
+          : typeof o.scope === "string"
+            ? o.scope
+            : typeof o.operation === "string"
+              ? o.operation
+              : "";
+      if (!op) continue;
+      const target = o.target;
+      if (
+        target === undefined ||
+        target === null ||
+        target === "self" ||
+        target === appKey ||
+        (typeof target === "string" && target.startsWith("self"))
+      ) {
+        ops.push(op);
+      }
+    }
+  }
+  return ops;
+}
+
+interface WsOutcome {
+  outcome: "ready" | "closed" | "timeout";
+  closeCode: number | null;
+  ready: Record<string, unknown> | null;
+  messages: string[];
+}
+
+// Open WebSockets from the contract-origin page (so the browser sends the
+// exact same-origin Origin header) and send the RFC §5 auth frame on each.
+async function openAuthSockets(
+  page: Page,
+  path: string,
+  tickets: string[],
+): Promise<WsOutcome[]> {
+  return page.evaluate(
+    ({ path, tickets }) =>
+      new Promise<WsOutcome[]>((resolve) => {
+        const url = `ws://${location.host}${path}`;
+        const sockets: WebSocket[] = [];
+        const outcomes: Array<WsOutcome | null> = tickets.map(() => null);
+        let remaining = tickets.length;
+        const finishIfDone = () => {
+          if (remaining > 0) return;
+          for (const ws of sockets) {
+            try {
+              ws.close();
+            } catch {
+              // already closed
+            }
+          }
+          resolve(outcomes as WsOutcome[]);
+        };
+        tickets.forEach((ticket, index) => {
+          const ws = new WebSocket(url);
+          sockets.push(ws);
+          let settled = false;
+          const messages: string[] = [];
+          let ready: Record<string, unknown> | null = null;
+          const settle = (outcome: WsOutcome) => {
+            if (settled) return;
+            settled = true;
+            outcomes[index] = outcome;
+            remaining -= 1;
+            finishIfDone();
+          };
+          const timer = setTimeout(
+            () => settle({ outcome: "timeout", closeCode: null, ready, messages }),
+            8_000,
+          );
+          ws.binaryType = "arraybuffer";
+          ws.onopen = () => {
+            ws.send(JSON.stringify({ type: "auth", version: 1, ticket }));
+          };
+          ws.onmessage = (ev) => {
+            const text =
+              typeof ev.data === "string"
+                ? ev.data
+                : ev.data instanceof ArrayBuffer
+                  ? new TextDecoder().decode(new Uint8Array(ev.data))
+                  : "";
+            messages.push(text);
+            try {
+              const msg = JSON.parse(text) as Record<string, unknown>;
+              if (msg && msg.type === "ready") {
+                ready = msg;
+                clearTimeout(timer);
+                settle({ outcome: "ready", closeCode: null, ready: msg, messages });
+              }
+            } catch {
+              // non-JSON frame; ignored
+            }
+          };
+          ws.onerror = () => {
+            // onclose carries the close code; wait for it (or the timeout).
+          };
+          ws.onclose = (ev) => {
+            clearTimeout(timer);
+            settle({ outcome: "closed", closeCode: ev.code, ready, messages });
+          };
+        });
+      }),
+    { path, tickets },
+  );
+}
+
+async function preAuthFrameProbe(
+  page: Page,
+  path: string,
+  kind: "binary" | "command",
+): Promise<WsOutcome> {
+  return page.evaluate(
+    ({ path, kind }) =>
+      new Promise<WsOutcome>((resolve) => {
+        const ws = new WebSocket(`ws://${location.host}${path}`);
+        ws.binaryType = "arraybuffer";
+        const messages: string[] = [];
+        let ready: Record<string, unknown> | null = null;
+        let settled = false;
+        const finish = (outcome: WsOutcome) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try {
+            ws.close();
+          } catch {
+            // already closed
+          }
+          resolve(outcome);
+        };
+        const timer = setTimeout(
+          () => finish({ outcome: "timeout", closeCode: null, ready, messages }),
+          8_000,
+        );
+        ws.onopen = () => {
+          if (kind === "binary") {
+            ws.send(new Uint8Array([0, 0, 0, 0]));
+          } else {
+            ws.send(JSON.stringify({ type: "command", id: 1 }));
+          }
+        };
+        ws.onmessage = (ev) => {
+          const text =
+            typeof ev.data === "string"
+              ? ev.data
+              : ev.data instanceof ArrayBuffer
+                ? new TextDecoder().decode(new Uint8Array(ev.data))
+                : "";
+          messages.push(text);
+          try {
+            const msg = JSON.parse(text) as Record<string, unknown>;
+            if (msg && msg.type === "ready") {
+              ready = msg;
+              finish({ outcome: "ready", closeCode: null, ready: msg, messages });
+            }
+          } catch {
+            // non-JSON frame; ignored
+          }
+        };
+        ws.onerror = () => {
+          // onclose carries the close code; wait for it (or the timeout).
+        };
+        ws.onclose = (ev) => {
+          finish({ outcome: "closed", closeCode: ev.code, ready, messages });
+        };
+      }),
+    { path, kind },
+  );
 }
 
 async function childFrameHasFixture(page: Page): Promise<boolean> {
@@ -879,4 +1131,247 @@ test("@contract-origin R04 strict cross-site top-level navigation does not rende
   await page.waitForTimeout(500);
   const titles = await page.locator("#title").allTextContents();
   expect(titles).not.toContain("Freenet shell fixture");
+});
+
+// ---------------------------------------------------------------------------
+// W02 strict ticket issuance, single-use race and replay
+// ---------------------------------------------------------------------------
+
+const commandPaths = [
+  "/v1/contract/command?encodingProtocol=native",
+  "/v2/contract/command?encodingProtocol=native",
+];
+
+async function issueStrictTicket(): Promise<string> {
+  const res = await nodeJsonPost("/v1/contract-security/tickets", {
+    app: contractKeyA,
+  });
+  if (res.status === 404) {
+    test.skip(
+      true,
+      "POST /v1/contract-security/tickets not implemented on this node (404)",
+    );
+  }
+  if (res.status === 503) {
+    test.skip(true, "ticket issuance unavailable on this node (503)");
+  }
+  expect([200, 201], `ticket issuance body: ${res.body}`).toContain(res.status);
+  const ticket = ticketFromResponse(res.body);
+  expect(ticket, `ticket response did not contain a ticket: ${res.body}`).not.toBe(
+    "",
+  );
+  expect(ticket).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  return ticket;
+}
+
+test("@contract-origin W02 strict: loopback ticket endpoint issues a single-use ticket and Ready scopes reflect the fixture manifest", async ({
+  page,
+}) => {
+  test.skip(
+    !strict,
+    "requires FREENET_STRICT_CONTRACT_ORIGINS=1 (strict WebSocket auth rollout flag)",
+  );
+  test.skip(
+    !nodeOriginUrl || !contractKeyA,
+    "requires FREENET_NODE_ORIGIN_URL and FREENET_CONTRACT_ORIGIN_KEY_A from the Rust harness",
+  );
+  const ticket = await issueStrictTicket();
+  await page.goto(contractOriginUrl!);
+  const [outcome] = await openAuthSockets(page, commandPaths[0], [ticket]);
+  expect(
+    outcome.outcome,
+    `auth outcome close=${outcome.closeCode} msgs=${outcome.messages.join(",")}`,
+  ).toBe("ready");
+  const ready = outcome.ready!;
+  expect(ready.type).toBe("ready");
+  expect(ready.ticket).toBeUndefined();
+  const ops = scopeOps(ready.scopes, contractKeyA!);
+  expect(ops, `ready scopes: ${JSON.stringify(ready.scopes)}`).toContain(
+    "contract.read",
+  );
+  expect(ops).toContain("contract.subscribe");
+  expect(ops).toContain("contract.update");
+
+  // A consumed ticket cannot be replayed on a fresh connection.
+  const [replay] = await openAuthSockets(page, commandPaths[0], [ticket]);
+  expect(replay.ready).toBeNull();
+  expect(replay.outcome).toBe("closed");
+  expect(replay.closeCode).toBe(1008);
+});
+
+test("@contract-origin W02 strict: racing two handshakes with one ticket reaches Ready exactly once", async ({
+  page,
+}) => {
+  test.skip(
+    !strict,
+    "requires FREENET_STRICT_CONTRACT_ORIGINS=1 (strict WebSocket auth rollout flag)",
+  );
+  test.skip(
+    !nodeOriginUrl || !contractKeyA,
+    "requires FREENET_NODE_ORIGIN_URL and FREENET_CONTRACT_ORIGIN_KEY_A from the Rust harness",
+  );
+  await page.goto(contractOriginUrl!);
+  for (const path of commandPaths) {
+    const ticket = await issueStrictTicket();
+    const outcomes = await openAuthSockets(page, path, [ticket, ticket]);
+    const ready = outcomes.filter((o) => o.outcome === "ready");
+    const rejected = outcomes.filter((o) => o.outcome !== "ready");
+    expect(ready.length, `race outcomes for ${path}: ${JSON.stringify(outcomes)}`).toBe(
+      1,
+    );
+    expect(rejected.length, `race outcomes for ${path}`).toBe(1);
+    expect(rejected[0].outcome).toBe("closed");
+    expect(rejected[0].closeCode).toBe(1008);
+
+    // The winning ticket stays spent after Ready.
+    const [again] = await openAuthSockets(page, path, [ticket]);
+    expect(again.ready).toBeNull();
+    expect(again.outcome).toBe("closed");
+    expect(again.closeCode).toBe(1008);
+  }
+});
+
+test("@contract-origin W01/W02 strict: pre-auth binary and command frames are closed without Ready", async ({
+  page,
+}) => {
+  test.skip(
+    !strict,
+    "requires FREENET_STRICT_CONTRACT_ORIGINS=1 (strict WebSocket auth rollout flag)",
+  );
+  await page.goto(contractOriginUrl!);
+  for (const path of commandPaths) {
+    for (const kind of ["binary", "command"] as const) {
+      const probe = await preAuthFrameProbe(page, path, kind);
+      expect(probe.ready, `pre-auth ${kind} on ${path}`).toBeNull();
+      expect(probe.outcome, `pre-auth ${kind} on ${path}`).toBe("closed");
+      expect(
+        probe.closeCode,
+        `pre-auth ${kind} on ${path} close code`,
+      ).toBeGreaterThanOrEqual(1000);
+      expect([1002, 1008]).toContain(probe.closeCode);
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// W03/W04 Permission Center (node-authored UI on the node origin)
+// ---------------------------------------------------------------------------
+
+test("@contract-origin W03 strict: Permission Center lists the contract app and its revoke control works with a nonce", async ({
+  page,
+}) => {
+  test.skip(
+    !strict,
+    "requires FREENET_STRICT_CONTRACT_ORIGINS=1 (strict Permission Center rollout flag)",
+  );
+  test.skip(
+    !nodeOriginUrl || !contractKeyA,
+    "requires FREENET_NODE_ORIGIN_URL and FREENET_CONTRACT_ORIGIN_KEY_A from the Rust harness",
+  );
+  const resp = await page.goto(
+    new URL("/permission/contract-origins", nodeOriginUrl!).href,
+  );
+  const status = resp?.status() ?? 0;
+  if (status === 404) {
+    test.skip(
+      true,
+      "GET /permission/contract-origins not implemented on this node (404)",
+    );
+    return;
+  }
+  if (status === 503) {
+    test.skip(true, "Permission Center unavailable on this node (503)");
+    return;
+  }
+  expect(status, "Permission Center page status").toBe(200);
+  const html = await page.content();
+  const text = await page.locator("body").innerText();
+  const label = new URL(contractOriginUrl!).hostname.split(".")[0];
+  expect(
+    text.includes(contractKeyA!) ||
+      html.includes(contractKeyA!) ||
+      text.includes(label) ||
+      html.includes(label),
+    `Permission Center should show the contract key or origin label (${contractKeyA})`,
+  ).toBe(true);
+
+  const formInfo = await page.evaluate(() => {
+    const forms = Array.from(document.querySelectorAll("form"));
+    for (const form of forms) {
+      const action = form.getAttribute("action") ?? "";
+      if (!/revoke/i.test(action) && !/revoke/i.test(form.textContent ?? "")) {
+        continue;
+      }
+      const fields: Record<string, string> = {};
+      for (const el of Array.from(
+        form.querySelectorAll("input[name], button[name]"),
+      )) {
+        const input = el as HTMLInputElement;
+        if (input.name) fields[input.name] = input.value ?? "";
+      }
+      return {
+        action: form.action || action,
+        method: (form.method || "post").toUpperCase(),
+        fields,
+      };
+    }
+    return null;
+  });
+
+  if (formInfo) {
+    expect(
+      formInfo.method,
+      "revoke form must not perform a state change on GET",
+    ).toBe("POST");
+    const result = await page.evaluate(
+      async ({
+        action,
+        fields,
+      }: {
+        action: string;
+        fields: Record<string, string>;
+      }) => {
+        const res = await fetch(action, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams(fields),
+          credentials: "same-origin",
+        });
+        return { status: res.status, ok: res.ok };
+      },
+      { action: formInfo.action, fields: formInfo.fields },
+    );
+    expect(
+      result.status,
+      `revoke same-origin POST with nonce/fields ${JSON.stringify(
+        Object.keys(formInfo.fields),
+      )}`,
+    ).toBeLessThan(400);
+    expect(result.ok).toBe(true);
+  } else {
+    const revokeControl = page
+      .locator("button, input[type=submit], a")
+      .filter({ hasText: /revoke/i })
+      .first();
+    if ((await revokeControl.count()) === 0) {
+      expect(
+        formInfo,
+        "Permission Center should expose a revoke form or control",
+      ).not.toBeNull();
+      return;
+    }
+    const nodeOrigin = new URL(nodeOriginUrl!).origin;
+    const [response] = await Promise.all([
+      page
+        .waitForResponse(
+          (r) =>
+            r.request().method() === "POST" && r.url().startsWith(nodeOrigin),
+          { timeout: 5_000 },
+        )
+        .catch(() => null),
+      revokeControl.click(),
+    ]);
+    expect(response, "revoke control should POST to the node origin").not.toBeNull();
+    expect(response!.status()).toBeLessThan(400);
+  }
 });

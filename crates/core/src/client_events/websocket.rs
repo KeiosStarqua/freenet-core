@@ -1738,6 +1738,11 @@ async fn websocket_commands(
     // Where the token came from, including a browser extension's grant
     // subprotocol (#6861).
     token_source: Option<Extension<UpgradeTokenSource>>,
+    // Strict contract-origin security state (RFC §4-5). OPTIONAL so legacy and
+    // test routers keep working; strict contract-origin upgrades refuse when
+    // the core is absent.
+    security: Option<Extension<Arc<crate::server::contract_security::SecurityCore>>>,
+    revisions: Option<Extension<Arc<crate::server::contract_security::revision::RevisionRegistry>>>,
     // Hosted active-user cap (#5773). OPTIONAL: installed only on a hosted
     // node with the cap on, so absence admits every connection.
     hosted_admission: Option<
@@ -1849,6 +1854,20 @@ async fn websocket_commands(
     };
     let op_rate_limiter = op_rate_limiter.map(|Extension(l)| l);
     let activity_secrets_dir = activity_secrets_dir.map(|Extension(d)| d);
+    // Strict contract-origin upgrades: validate Origin canonically, bind the
+    // expected principal (including verified revision and grant epoch), and
+    // reserve a bounded pending-upgrade slot before upgrading. The ticket is
+    // exchanged only on the first WebSocket text frame.
+    let strict_origin = match prepare_strict_origin_runtime(
+        crate::server::client_api::strict_contract_origins(),
+        &headers,
+        contract_origin,
+        security.map(|Extension(s)| s),
+        revisions.map(|Extension(r)| r),
+    ) {
+        Ok(runtime) => runtime,
+        Err((status, reason)) => return (status, reason).into_response(),
+    };
     // A grant is consulted only where it could be honoured: not on a hosted
     // node (whose connections run under a per-user namespace), not for a token
     // taken from the query string, not when the upgrade came through a reverse
@@ -1878,7 +1897,12 @@ async fn websocket_commands(
         let mut live_grant: Option<LiveGrantGuard> = None;
         // Get the data we need from the DashMap
         // Track whether a token was provided but is invalid (stale/expired)
-        let (auth_and_instance, token_check) = if let Some(origin_contract) = contract_origin {
+        let (auth_and_instance, token_check) = if strict_origin.is_some() {
+            // Strict contract-origin: the connection starts unauthenticated
+            // (AwaitAuth via the ticket frame). Neither the Host header nor an
+            // `authToken` query parameter binds identity here.
+            (None, TokenCheck::Valid)
+        } else if let Some(origin_contract) = contract_origin {
             // Contract-origin host: the Host header (origin gate already
             // checked in `connection_info`) is authoritative. Keep the app's
             // page token when it belongs to this contract, else use an
@@ -2005,6 +2029,7 @@ async fn websocket_commands(
             encoding_protoc,
             api_version,
             ws,
+            strict_origin,
         )
         .await
         {
@@ -2125,6 +2150,7 @@ async fn websocket_interface(
     encoding_protoc: EncodingProtocol,
     api_version: ApiVersion,
     ws: WebSocket,
+    strict_origin: Option<StrictOriginRuntime>,
 ) -> anyhow::Result<()> {
     let (mut response_rx, client_id, evicted) =
         new_client_connection(&request_sender, auth_token.clone()).await?;
@@ -2155,6 +2181,10 @@ async fn websocket_interface(
         ),
         next_stream_id: 0,
         blocked_node_queries_logged: false,
+        browser_session: None,
+        browser_security: None,
+        browser_app: None,
+        browser_close_code: None,
     };
 
     // If a token was provided but is invalid (stale/expired), or could not be
@@ -2254,6 +2284,166 @@ async fn websocket_interface(
         return Ok(());
     }
 
+    // Strict contract-origin bootstrap (RFC §5): wait at most
+    // AUTH_FRAME_DEADLINE for one JSON text auth frame, consume the single-use
+    // ticket against the expected principal, and enter the command loop only
+    // after sending Ready. Pre-auth commands never reach process_client_request.
+    let mut strict_session_guard: Option<BrowserSessionGuard> = None;
+    if let Some(strict) = strict_origin {
+        let StrictOriginRuntime {
+            security,
+            expected_principal,
+            mut pending,
+        } = strict;
+        const AUTH_MAX_BYTES: usize =
+            crate::server::contract_security::MAX_UNAUTHENTICATED_FRAME_BYTES;
+        let auth_frame = match tokio::time::timeout(
+            crate::server::contract_security::AUTH_FRAME_DEADLINE,
+            async {
+                loop {
+                    match client_stream.next().await {
+                        None => return Err((None, "connection closed")),
+                        Some(Err(_)) => return Err((None, "connection error")),
+                        Some(Ok(Message::Text(text))) => {
+                            let bytes = text.as_bytes();
+                            if bytes.len() > AUTH_MAX_BYTES {
+                                return Err((Some(1009u16), "auth frame too large"));
+                            }
+                            let frame: StrictAuthFrame = match serde_json::from_slice(bytes) {
+                                Ok(frame) => frame,
+                                Err(_) => return Err((Some(1002u16), "malformed auth frame")),
+                            };
+                            if frame.kind != "auth" {
+                                return Err((Some(1008u16), "authentication required"));
+                            }
+                            if frame.version != 1 {
+                                return Err((Some(1002u16), "unsupported auth version"));
+                            }
+                            return Ok(frame);
+                        }
+                        Some(Ok(Message::Binary(data))) => {
+                            if data.len() > AUTH_MAX_BYTES {
+                                return Err((Some(1009u16), "frame too large"));
+                            }
+                            return Err((Some(1008u16), "authentication required"));
+                        }
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                        Some(Ok(Message::Close(_))) => return Err((None, "connection closed")),
+                        Some(Ok(_)) => return Err((Some(1008u16), "authentication required")),
+                    }
+                }
+            },
+        )
+        .await
+        {
+            Ok(Ok(frame)) => frame,
+            Ok(Err((code, reason))) => {
+                notify_disconnect(
+                    &request_sender,
+                    client_id,
+                    &auth_token,
+                    connection_scope,
+                    api_version,
+                )
+                .await;
+                if let Some(code) = code {
+                    let _ = send_ws_close(
+                        &mut server_sink,
+                        Some(CloseFrame {
+                            code,
+                            reason: reason.into(),
+                        }),
+                    )
+                    .await;
+                }
+                return Ok(());
+            }
+            Err(_) => {
+                notify_disconnect(
+                    &request_sender,
+                    client_id,
+                    &auth_token,
+                    connection_scope,
+                    api_version,
+                )
+                .await;
+                let _ = send_ws_close(
+                    &mut server_sink,
+                    Some(CloseFrame {
+                        code: 1008,
+                        reason: "authentication timeout".into(),
+                    }),
+                )
+                .await;
+                return Ok(());
+            }
+        };
+
+        let now = tokio::time::Instant::now();
+        let session = match security.exchange_ticket(
+            &auth_frame.ticket,
+            &expected_principal,
+            crate::server::contract_security::WS_TICKET_AUDIENCE,
+            now,
+        ) {
+            Ok(session) => session,
+            Err(denial) => {
+                tracing::debug!(
+                    reason = ?denial.reason(),
+                    "Rejected strict contract-origin authentication ticket"
+                );
+                notify_disconnect(
+                    &request_sender,
+                    client_id,
+                    &auth_token,
+                    connection_scope,
+                    api_version,
+                )
+                .await;
+                let _ = send_ws_close(
+                    &mut server_sink,
+                    Some(CloseFrame {
+                        code: 1008,
+                        reason: "authentication failed".into(),
+                    }),
+                )
+                .await;
+                return Ok(());
+            }
+        };
+        pending.release();
+        conn_state.browser_session = Some(session.id());
+        conn_state.browser_security = Some(security.clone());
+        conn_state.browser_app = Some(*expected_principal.app());
+        strict_session_guard = Some(BrowserSessionGuard::new(security.clone(), session.id()));
+
+        let remaining_secs = session
+            .expires_at()
+            .saturating_duration_since(now)
+            .as_secs();
+        let mut scopes: Vec<&'static str> = session
+            .scopes()
+            .iter()
+            .map(|grant| grant.scope.as_manifest_op())
+            .collect();
+        scopes.sort_unstable();
+        scopes.dedup();
+        let ready = serde_json::json!({
+            "type": "ready",
+            "expires_in_seconds": remaining_secs,
+            "scopes": scopes,
+        });
+        send_ws_frame_with_timeout(
+            &mut server_sink,
+            Message::Text(ready.to_string().into()),
+            WS_SEND_TIMEOUT,
+        )
+        .await?;
+    }
+    // Held until the connection task exits; Drop closes the session and clears
+    // its session-only grants. Pending slots were released above or on failure.
+    let _strict_session_guard = strict_session_guard;
+
     // Per-connection rate limiter for delegate operations (#3305, #3332)
     let mut delegate_rate_limiter = DelegateRateLimiter::new();
 
@@ -2324,12 +2514,14 @@ async fn websocket_interface(
                     return Ok(());
                 }
                 // Process the request outside the select -- runs to completion
+                let forwarded_origin_contract =
+                    auth_token.as_ref().map(|t| t.1).or(conn_state.browser_app);
                 match process_client_request(
                     client_id,
                     next_msg,
                     &request_sender,
                     auth_token.as_ref().map(|t| &t.0),
-                    auth_token.as_ref().map(|t| t.1),
+                    forwarded_origin_contract,
                     connection_scope,
                     user_context.as_ref(),
                     op_rate_limiter.as_ref(),
@@ -2351,7 +2543,9 @@ async fn websocket_interface(
                     Err(None) => {
                         tracing::debug!(%client_id, "client channel closed during request processing");
                         notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
-                        if let Err(e) = send_ws_close(&mut server_sink, None).await {
+                        if conn_state.browser_close_code.is_some() {
+                            close_browser_session_invalid(&mut server_sink).await;
+                        } else if let Err(e) = send_ws_close(&mut server_sink, None).await {
                             tracing::debug!(error = %e, "Failed to send WebSocket close frame");
                         }
                         return Ok(())
@@ -2394,6 +2588,19 @@ async fn websocket_interface(
             // branch for the current pass: a closed listener never ends the
             // connection.
             Some(notification) = listeners.next(), if !listeners.is_empty() => {
+                // RFC §5: expired, revoked or closed browser sessions must not
+                // receive any further subscription event.
+                if let (Some(security), Some(session_id)) =
+                    (conn_state.browser_security.as_ref(), conn_state.browser_session)
+                {
+                    let now = tokio::time::Instant::now();
+                    if security.sessions.heartbeat(session_id, now).is_err() {
+                        tracing::info!(%client_id, "Closing WebSocket connection with an invalid contract session");
+                        notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
+                        close_browser_session_invalid(&mut server_sink).await;
+                        return Ok(());
+                    }
+                }
                 // `ApplicationMessages` successes arrive via the per-app
                 // notification listener rather than `process_host_response`.
                 // Decay any prior backoff streak on success so recovered
@@ -2936,6 +3143,215 @@ struct ConnectionState {
     reassembly: BoundedReassembly,
     next_stream_id: u32,
     blocked_node_queries_logged: bool,
+    /// Strict contract-origin browser session established by ticket exchange.
+    browser_session: Option<crate::server::contract_security::SessionId>,
+    /// Security core handle for strict contract-origin connections. `None` for
+    /// legacy/non-strict and native connections.
+    browser_security: Option<Arc<crate::server::contract_security::SecurityCore>>,
+    /// Contract app bound to the strict browser session, forwarded as
+    /// `origin_contract` after authentication.
+    browser_app: Option<ContractInstanceId>,
+    /// Close code requested by the strict authorization path (1008 for an
+    /// expired/revoked/closed session), applied by the connection loop.
+    browser_close_code: Option<u16>,
+}
+
+/// Reserved pending-upgrade slot for a strict contract-origin WebSocket.
+/// Releases the slot on every exit path unless handed off to a session.
+struct PendingUpgradeGuard {
+    security: Arc<crate::server::contract_security::SecurityCore>,
+    pending_id: Option<crate::server::contract_security::SessionId>,
+}
+
+impl PendingUpgradeGuard {
+    fn new(
+        security: Arc<crate::server::contract_security::SecurityCore>,
+        pending_id: crate::server::contract_security::SessionId,
+    ) -> Self {
+        Self {
+            security,
+            pending_id: Some(pending_id),
+        }
+    }
+
+    fn release(&mut self) {
+        if let Some(id) = self.pending_id.take() {
+            self.security.sessions.finish_pending_upgrade(id);
+        }
+    }
+}
+
+impl Drop for PendingUpgradeGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Closes a strict contract-origin session and removes its session-only grants
+/// when the WebSocket ends or fails.
+struct BrowserSessionGuard {
+    security: Arc<crate::server::contract_security::SecurityCore>,
+    session_id: Option<crate::server::contract_security::SessionId>,
+}
+
+impl BrowserSessionGuard {
+    fn new(
+        security: Arc<crate::server::contract_security::SecurityCore>,
+        session_id: crate::server::contract_security::SessionId,
+    ) -> Self {
+        Self {
+            security,
+            session_id: Some(session_id),
+        }
+    }
+}
+
+impl Drop for BrowserSessionGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.session_id.take() {
+            self.security.sessions.close(id);
+            self.security.grants.clear_session_grants(id);
+        }
+    }
+}
+
+/// Per-connection strict contract-origin state carried from the upgrade.
+struct StrictOriginRuntime {
+    security: Arc<crate::server::contract_security::SecurityCore>,
+    expected_principal: crate::server::contract_security::Principal,
+    pending: PendingUpgradeGuard,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictAuthFrame {
+    #[serde(rename = "type")]
+    kind: String,
+    version: u32,
+    ticket: String,
+}
+
+/// Prepare strict contract-origin state at upgrade time. Returns `Ok(None)`
+/// when strict mode is off or the request is not on a contract origin.
+fn prepare_strict_origin_runtime(
+    strict_enabled: bool,
+    headers: &axum::http::HeaderMap,
+    contract_origin: Option<ContractInstanceId>,
+    security: Option<Arc<crate::server::contract_security::SecurityCore>>,
+    revisions: Option<Arc<crate::server::contract_security::revision::RevisionRegistry>>,
+) -> Result<Option<StrictOriginRuntime>, (StatusCode, &'static str)> {
+    if !strict_enabled {
+        return Ok(None);
+    }
+    let Some(contract) = contract_origin else {
+        return Ok(None);
+    };
+    let Some(security) = security else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "contract-origin security state is unavailable",
+        ));
+    };
+    let mut origins = headers.get_all(axum::http::header::ORIGIN).iter();
+    let (Some(raw_origin), None) = (origins.next(), origins.next()) else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "contract-origin WebSocket requires exactly one Origin header",
+        ));
+    };
+    let Ok(raw_origin) = raw_origin.to_str() else {
+        return Err((StatusCode::FORBIDDEN, "Invalid Origin header"));
+    };
+    let Ok(origin) = crate::server::contract_security::ValidatedOrigin::parse(raw_origin) else {
+        return Err((StatusCode::FORBIDDEN, "Invalid Origin header"));
+    };
+    if !origin.matches_contract_host(&contract) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "WebSocket Origin does not match the contract host",
+        ));
+    }
+    let profile = crate::server::contract_security::local_profile_id();
+    let revision = revisions
+        .as_ref()
+        .and_then(|revisions| revisions.current_digest(&contract))
+        .unwrap_or(crate::server::contract_security::BundleDigest::new(
+            [0u8; 32],
+        ));
+    let epoch = security.grants.epoch(&profile, &contract);
+    let expected_principal = crate::server::contract_security::Principal::new(
+        profile.clone(),
+        contract,
+        revision,
+        origin,
+        epoch,
+    );
+    let now = tokio::time::Instant::now();
+    let pending_id = security
+        .sessions
+        .begin_pending_upgrade(profile, contract, now)
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "contract-origin pending upgrade capacity reached",
+            )
+        })?;
+    Ok(Some(StrictOriginRuntime {
+        security: security.clone(),
+        expected_principal,
+        pending: PendingUpgradeGuard::new(security, pending_id),
+    }))
+}
+
+fn encode_client_error_frame(
+    error: &ClientError,
+    encoding: EncodingProtocol,
+) -> Result<Vec<u8>, String> {
+    match encoding {
+        EncodingProtocol::Flatbuffers => Ok(encode_client_error_fbs(error)),
+        EncodingProtocol::Native => {
+            bincode::serialize(&Err::<HostResponse, ClientError>(error.clone()))
+                .map_err(|err| err.to_string())
+        }
+    }
+}
+
+fn is_session_invalid_reason(reason: &crate::server::contract_security::DenialReason) -> bool {
+    use crate::server::contract_security::DenialReason;
+    matches!(
+        reason,
+        DenialReason::Unauthenticated
+            | DenialReason::NotReady
+            | DenialReason::Closed
+            | DenialReason::Expired
+            | DenialReason::IdleTimeout
+            | DenialReason::Revoked
+            | DenialReason::EpochMismatch
+            | DenialReason::RevisionMismatch
+            | DenialReason::OriginMismatch
+            | DenialReason::TicketInvalid
+            | DenialReason::TicketExpired
+            | DenialReason::TicketReplayed
+            | DenialReason::AudienceMismatch
+    )
+}
+
+async fn close_browser_session_invalid<S, E>(tx: &mut S)
+where
+    S: futures::Sink<Message, Error = E> + Unpin,
+    E: Into<anyhow::Error>,
+{
+    if let Err(e) = send_ws_close(
+        tx,
+        Some(CloseFrame {
+            code: 1008,
+            reason: "session invalid".into(),
+        }),
+    )
+    .await
+    {
+        tracing::debug!(error = %e, "Failed to send WebSocket close frame after session invalidation");
+    }
 }
 
 /// Extract `StreamContent` metadata from a host response for `StreamHeader`.
@@ -3173,6 +3589,46 @@ async fn process_client_request(
     } else {
         req
     };
+
+    // RFC §4: strict contract-origin authorization runs after decode and
+    // reassembly and before any backend dispatch or side effect. The check is
+    // fail-closed for unsupported variants and covers every operation in the
+    // request. Execution-boundary backup: operations/executor dispatch should
+    // also require a Permit for strict sessions (outside this file).
+    if let Some(security) = conn_state.browser_security.clone() {
+        let Some(session_id) = conn_state.browser_session else {
+            let error: ClientError = ErrorKind::OperationError {
+                cause: std::borrow::Cow::Borrowed("permission denied"),
+            }
+            .into();
+            let bytes = encode_client_error_frame(&error, conn_state.encoding_protoc)
+                .map_err(|err| Some(anyhow::anyhow!("serialize error: {err}")))?;
+            return Ok(Some(Message::Binary(bytes.into())));
+        };
+        let now = tokio::time::Instant::now();
+        if let Err(denial) = security.authorize_request(session_id, &req, now) {
+            if is_session_invalid_reason(denial.reason()) {
+                conn_state.browser_close_code = Some(1008);
+                return Err(None);
+            }
+            let error: ClientError = ErrorKind::OperationError {
+                cause: std::borrow::Cow::Borrowed(denial.external_message()),
+            }
+            .into();
+            let bytes = encode_client_error_frame(&error, conn_state.encoding_protoc)
+                .map_err(|err| Some(anyhow::anyhow!("serialize error: {err}")))?;
+            return Ok(Some(Message::Binary(bytes.into())));
+        }
+        if security.limiter.check_command(session_id, now).is_err() {
+            let error: ClientError = ErrorKind::OperationError {
+                cause: std::borrow::Cow::Borrowed("rate limited"),
+            }
+            .into();
+            let bytes = encode_client_error_frame(&error, conn_state.encoding_protoc)
+                .map_err(|err| Some(anyhow::anyhow!("serialize error: {err}")))?;
+            return Ok(Some(Message::Binary(bytes.into())));
+        }
+    }
 
     // Rate-limit delegate requests that have been failing repeatedly (#3305).
     // If the delegate key is in backoff, reject the request immediately without
@@ -4843,6 +5299,7 @@ mod tests {
                         EncodingProtocol::Native,
                         ApiVersion::V1,
                         socket,
+                        None,
                     )
                     .await,
                 );
@@ -5825,6 +6282,7 @@ mod tests {
                         EncodingProtocol::Native,
                         ApiVersion::V1,
                         socket,
+                        None,
                     )
                     .await,
                 );
@@ -5885,6 +6343,10 @@ mod tests {
             reassembly: BoundedReassembly::new(ReassemblyBudget::for_host(), None),
             next_stream_id: 0,
             blocked_node_queries_logged: false,
+            browser_session: None,
+            browser_security: None,
+            browser_app: None,
+            browser_close_code: None,
         }
     }
 
@@ -8325,7 +8787,7 @@ mod tests {
         encoding: EncodingProtocol,
         token_check: TokenCheck,
     ) -> WsHarness {
-        let server = ws_harness_server(encoding, token_check, None, None);
+        let server = ws_harness_server(encoding, token_check, None, None, None);
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -8380,6 +8842,7 @@ mod tests {
             TokenCheck::Valid,
             live_grant,
             user_context,
+            None,
         );
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let app = server.app.clone();
@@ -8399,6 +8862,7 @@ mod tests {
         token_check: TokenCheck,
         live_grant: Option<LiveGrantGuard>,
         user_context: Option<UserSecretContext>,
+        strict_origin: Option<StrictOriginRuntime>,
     ) -> WsHarnessServer {
         use tokio::sync::oneshot;
 
@@ -8429,6 +8893,7 @@ mod tests {
         });
 
         let live_grant = Arc::new(std::sync::Mutex::new(live_grant));
+        let strict_origin = Arc::new(std::sync::Mutex::new(strict_origin));
         let requests = req_tx.clone();
         let chunk_budget = ReassemblyBudget::for_host();
         let app = Router::new()
@@ -8438,6 +8903,7 @@ mod tests {
                     move |ws: WebSocketUpgrade, Extension(rs): Extension<WebSocketRequest>| async move {
                         configure_upgrade(ws).on_upgrade(move |socket| async move {
                             let live_grant = live_grant.lock().unwrap().take();
+                            let strict_origin = strict_origin.lock().unwrap().take();
                             drop(
                                 websocket_interface(
                                     rs,
@@ -8451,6 +8917,7 @@ mod tests {
                                     encoding,
                                     ApiVersion::V1,
                                     socket,
+                                    strict_origin,
                                 )
                                 .await,
                             );
@@ -9941,6 +10408,7 @@ mod tests {
                             EncodingProtocol::Native,
                             ApiVersion::V1,
                             socket,
+                            None,
                         )
                         .await,
                     );
@@ -11087,5 +11555,582 @@ mod tests {
             "unexpected production `.into_fbs_bytes()` call(s) in websocket.rs \
              (use `encode_client_error_fbs` for ClientError): {into_fbs_hits:?}"
         );
+    }
+
+    // ---- Strict contract-origin WebSocket auth and authorization (RFC §4-5) ----
+
+    use crate::server::contract_security::{
+        BundleDigest, COMMAND_BURST, Principal, Scope, ScopeGrant, ScopeSet, SecurityCore,
+        SessionId, TICKET_TTL, TargetId, ValidatedOrigin, WS_TICKET_AUDIENCE,
+    };
+    use tokio_tungstenite::tungstenite::Message as TMessage;
+
+    fn strict_principal(app: ContractInstanceId, security: &SecurityCore) -> Principal {
+        let profile = crate::server::contract_security::local_profile_id();
+        let epoch = security.grants.epoch(&profile, &app);
+        Principal::new(
+            profile,
+            app,
+            BundleDigest::new([0u8; 32]),
+            ValidatedOrigin::for_contract(&app, 80),
+            epoch,
+        )
+    }
+
+    fn read_scope(app: &ContractInstanceId) -> ScopeSet {
+        std::iter::once(ScopeGrant::new(
+            Scope::ContractRead,
+            TargetId::from_contract(app),
+        ))
+        .collect()
+    }
+
+    async fn start_strict_ws_harness_for(
+        security: Arc<SecurityCore>,
+        expected: Principal,
+    ) -> WsHarness {
+        let profile = expected.profile().clone();
+        let app = *expected.app();
+        let pending_id = security
+            .sessions
+            .begin_pending_upgrade(profile, app, tokio::time::Instant::now())
+            .expect("pending upgrade slot");
+        let runtime = StrictOriginRuntime {
+            security: security.clone(),
+            expected_principal: expected,
+            pending: PendingUpgradeGuard::new(security, pending_id),
+        };
+        let server = ws_harness_server(
+            EncodingProtocol::Native,
+            TokenCheck::Valid,
+            None,
+            None,
+            Some(runtime),
+        );
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let router = server.app.clone();
+        tokio::spawn(async move {
+            drop(axum::serve(OneConnection(Some(server_io)), router).await);
+        });
+        let (client, _resp) = tokio_tungstenite::client_async("ws://localhost/ws", client_io)
+            .await
+            .expect("ws connect");
+        server.connected(client).await
+    }
+
+    async fn read_close_code<S>(client: &mut tokio_tungstenite::WebSocketStream<S>) -> Option<u16>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        tokio::time::timeout(WS_STEP, async {
+            while let Some(frame) = client.next().await {
+                match frame.expect("ws frame") {
+                    TMessage::Close(Some(cf)) => return Some(u16::from(cf.code)),
+                    TMessage::Close(None) => return None,
+                    _ => continue,
+                }
+            }
+            None
+        })
+        .await
+        .expect("timed out waiting for close frame")
+    }
+
+    async fn send_auth<S>(h: &mut WsHarness<S>, ticket: &str)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let frame = serde_json::json!({
+            "type": "auth",
+            "version": 1,
+            "ticket": ticket,
+        });
+        h.client
+            .send(TMessage::Text(frame.to_string().into()))
+            .await
+            .expect("send auth frame");
+    }
+
+    async fn read_ready<S>(h: &mut WsHarness<S>) -> serde_json::Value
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let frame = tokio::time::timeout(WS_STEP, h.client.next())
+            .await
+            .expect("timed out waiting for ready")
+            .expect("connection open")
+            .expect("ws frame");
+        let TMessage::Text(text) = frame else {
+            panic!("expected ready text frame, got {frame:?}");
+        };
+        serde_json::from_str(&text).expect("ready frame JSON")
+    }
+
+    async fn wait_pending_clear(security: &SecurityCore) {
+        tokio::time::timeout(WS_STEP, async {
+            while security.sessions.pending_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("pending upgrade slot was not released");
+    }
+
+    fn assert_no_command_forwarded<S>(h: &mut WsHarness<S>)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        while let Ok(req) = h.forwarded.try_recv() {
+            assert!(
+                matches!(req, ClientRequest::Disconnect { .. }),
+                "unexpected forwarded request: {req:?}"
+            );
+        }
+    }
+
+    async fn strict_reject_frame(
+        security: &Arc<SecurityCore>,
+        principal: &Principal,
+        frame: TMessage,
+        expected_code: u16,
+    ) {
+        let mut h = start_strict_ws_harness_for(security.clone(), principal.clone()).await;
+        h.client.send(frame).await.expect("send frame");
+        assert_eq!(
+            read_close_code(&mut h.client).await,
+            Some(expected_code),
+            "unexpected close code"
+        );
+        assert_no_command_forwarded(&mut h);
+        wait_pending_clear(security).await;
+    }
+
+    #[tokio::test]
+    async fn strict_contract_origin_rejects_pre_auth_binary_command_malformed_and_oversized() {
+        let security = Arc::new(SecurityCore::new());
+        let app = ContractInstanceId::new([7u8; 32]);
+        let principal = strict_principal(app, &security);
+        let binary = bincode::serialize(&ClientRequest::ContractOp(ContractRequest::Get {
+            key: app,
+            return_contract_code: false,
+            subscribe: false,
+            blocking_subscribe: false,
+        }))
+        .unwrap();
+        strict_reject_frame(&security, &principal, TMessage::Binary(binary.into()), 1008).await;
+        strict_reject_frame(
+            &security,
+            &principal,
+            TMessage::Text(r#"{"type":"command","version":1,"ticket":"x"}"#.into()),
+            1008,
+        )
+        .await;
+        strict_reject_frame(
+            &security,
+            &principal,
+            TMessage::Text("not json".into()),
+            1002,
+        )
+        .await;
+        let oversized = format!(
+            r#"{{"type":"auth","version":1,"ticket":"{}"}}"#,
+            "A".repeat(2048)
+        );
+        strict_reject_frame(
+            &security,
+            &principal,
+            TMessage::Text(oversized.into()),
+            1009,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn strict_contract_origin_accepts_ticket_and_reaches_ready() {
+        let security = Arc::new(SecurityCore::new());
+        let app = ContractInstanceId::new([7u8; 32]);
+        let principal = strict_principal(app, &security);
+        let ticket = security
+            .issue_ticket(
+                principal.clone(),
+                read_scope(&app),
+                WS_TICKET_AUDIENCE,
+                tokio::time::Instant::now(),
+            )
+            .unwrap();
+        let mut h = start_strict_ws_harness_for(security.clone(), principal).await;
+        send_auth(&mut h, ticket.expose()).await;
+        let ready = read_ready(&mut h).await;
+        assert_eq!(ready["type"], "ready");
+        assert_eq!(ready["scopes"], serde_json::json!(["contract.read"]));
+        assert!(ready["expires_in_seconds"].as_u64().unwrap() > 0);
+        assert_eq!(security.sessions.pending_count(), 0);
+        assert_eq!(security.sessions.active_count(), 1);
+
+        // Authorized read dispatches after Ready.
+        let get = bincode::serialize(&ClientRequest::ContractOp(ContractRequest::Get {
+            key: app,
+            return_contract_code: false,
+            subscribe: false,
+            blocking_subscribe: false,
+        }))
+        .unwrap();
+        h.client
+            .send(TMessage::Binary(get.into()))
+            .await
+            .expect("send authorized get");
+        let forwarded = tokio::time::timeout(WS_STEP, h.forwarded.recv())
+            .await
+            .expect("timed out waiting for forwarded read")
+            .expect("read forwarded");
+        assert!(matches!(
+            forwarded,
+            ClientRequest::ContractOp(ContractRequest::Get { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn strict_contract_origin_rejects_invalid_expired_and_replayed_tickets() {
+        let security = Arc::new(SecurityCore::new());
+        let app = ContractInstanceId::new([7u8; 32]);
+        let principal = strict_principal(app, &security);
+
+        // Invalid: canonical shape, never issued.
+        let invalid = "A".repeat(43);
+        let mut h = start_strict_ws_harness_for(security.clone(), principal.clone()).await;
+        send_auth(&mut h, &invalid).await;
+        assert_eq!(read_close_code(&mut h.client).await, Some(1008));
+        assert_no_command_forwarded(&mut h);
+        wait_pending_clear(&security).await;
+
+        // Expired: issued with a past clock so its deadline has passed.
+        let past = tokio::time::Instant::now() - TICKET_TTL - Duration::from_secs(1);
+        let expired = security
+            .issue_ticket(
+                principal.clone(),
+                read_scope(&app),
+                WS_TICKET_AUDIENCE,
+                past,
+            )
+            .unwrap();
+        let mut h = start_strict_ws_harness_for(security.clone(), principal.clone()).await;
+        send_auth(&mut h, expired.expose()).await;
+        assert_eq!(read_close_code(&mut h.client).await, Some(1008));
+        assert_no_command_forwarded(&mut h);
+        wait_pending_clear(&security).await;
+
+        // Replayed: first connection reaches Ready, second using the same
+        // ticket is rejected.
+        let ticket = security
+            .issue_ticket(
+                principal.clone(),
+                read_scope(&app),
+                WS_TICKET_AUDIENCE,
+                tokio::time::Instant::now(),
+            )
+            .unwrap();
+        let mut h1 = start_strict_ws_harness_for(security.clone(), principal.clone()).await;
+        send_auth(&mut h1, ticket.expose()).await;
+        assert_eq!(read_ready(&mut h1).await["type"], "ready");
+        let mut h2 = start_strict_ws_harness_for(security, principal).await;
+        send_auth(&mut h2, ticket.expose()).await;
+        assert_eq!(read_close_code(&mut h2.client).await, Some(1008));
+        assert_no_command_forwarded(&mut h2);
+    }
+
+    async fn strict_conn_with_session(
+        security: &Arc<SecurityCore>,
+        app: ContractInstanceId,
+        principal: Principal,
+        scopes: ScopeSet,
+    ) -> (ConnectionState, SessionId) {
+        let ticket = security
+            .issue_ticket(
+                principal.clone(),
+                scopes,
+                WS_TICKET_AUDIENCE,
+                tokio::time::Instant::now(),
+            )
+            .unwrap();
+        let session = security
+            .exchange_ticket(
+                ticket.expose(),
+                &principal,
+                WS_TICKET_AUDIENCE,
+                tokio::time::Instant::now(),
+            )
+            .unwrap();
+        let mut conn = test_conn_state(EncodingProtocol::Native);
+        conn.browser_session = Some(session.id());
+        conn.browser_security = Some(security.clone());
+        conn.browser_app = Some(app);
+        (conn, session.id())
+    }
+
+    #[tokio::test]
+    async fn strict_denied_operation_produces_no_request_and_authorized_read_proceeds() {
+        let security = Arc::new(SecurityCore::new());
+        let app = ContractInstanceId::new([7u8; 32]);
+        let other = ContractInstanceId::new([8u8; 32]);
+        let principal = strict_principal(app, &security);
+        let (mut conn, _session_id) =
+            strict_conn_with_session(&security, app, principal, read_scope(&app)).await;
+
+        // Denied target: permission error frame, nothing forwarded.
+        let (tx, mut rx) = mpsc::channel::<ClientConnection>(8);
+        let denied = encode_req(ClientRequest::ContractOp(ContractRequest::Get {
+            key: other,
+            return_contract_code: false,
+            subscribe: false,
+            blocking_subscribe: false,
+        }));
+        let out = process_client_request(
+            ClientId::next(),
+            Ok(denied),
+            &tx,
+            None,
+            Some(app),
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut DelegateRateLimiter::new(),
+            &mut conn,
+        )
+        .await
+        .expect("denied op returns error frame")
+        .expect("denied op yields a response");
+        let Message::Binary(bytes) = out else {
+            panic!("expected binary permission error frame");
+        };
+        let err = bincode::deserialize::<Result<HostResponse, ClientError>>(&bytes)
+            .expect("native error frame")
+            .expect_err("denied op must be Err");
+        assert!(
+            err.to_string().contains("permission denied"),
+            "unexpected error: {err}"
+        );
+        assert!(rx.try_recv().is_err(), "denied op must not dispatch");
+
+        // Authorized read on the app itself is forwarded.
+        let allowed = encode_req(ClientRequest::ContractOp(ContractRequest::Get {
+            key: app,
+            return_contract_code: false,
+            subscribe: false,
+            blocking_subscribe: false,
+        }));
+        let out = process_client_request(
+            ClientId::next(),
+            Ok(allowed),
+            &tx,
+            None,
+            Some(app),
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut DelegateRateLimiter::new(),
+            &mut conn,
+        )
+        .await
+        .expect("authorized op succeeds")
+        .is_none();
+        assert!(
+            out,
+            "authorized read dispatches without a local error frame"
+        );
+        let forwarded = rx.try_recv().expect("authorized read forwarded");
+        match forwarded {
+            ClientConnection::Request {
+                req,
+                origin_contract,
+                ..
+            } => {
+                assert_eq!(origin_contract, Some(app));
+                assert!(matches!(
+                    *req,
+                    ClientRequest::ContractOp(ContractRequest::Get { .. })
+                ));
+            }
+            other => panic!("unexpected ClientConnection: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_command_rate_limit_rejects_without_dispatch() {
+        let security = Arc::new(SecurityCore::new());
+        let app = ContractInstanceId::new([7u8; 32]);
+        let principal = strict_principal(app, &security);
+        let (mut conn, session_id) =
+            strict_conn_with_session(&security, app, principal, read_scope(&app)).await;
+        // Use a future fixed clock so the bucket's last_refill is ahead of the
+        // real `Instant::now()` used by process_client_request: no refill can
+        // occur between spending the burst and the request under test.
+        let now = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut spent = 0;
+        while security.limiter.check_command(session_id, now).is_ok() {
+            spent += 1;
+            assert!(spent <= COMMAND_BURST as usize + 1);
+        }
+        let (tx, mut rx) = mpsc::channel::<ClientConnection>(8);
+        let allowed = encode_req(ClientRequest::ContractOp(ContractRequest::Get {
+            key: app,
+            return_contract_code: false,
+            subscribe: false,
+            blocking_subscribe: false,
+        }));
+        let out = process_client_request(
+            ClientId::next(),
+            Ok(allowed),
+            &tx,
+            None,
+            Some(app),
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut DelegateRateLimiter::new(),
+            &mut conn,
+        )
+        .await
+        .expect("rate-limited op returns error frame")
+        .expect("rate-limited op yields response");
+        let Message::Binary(bytes) = out else {
+            panic!("expected binary rate-limit frame");
+        };
+        let err = bincode::deserialize::<Result<HostResponse, ClientError>>(&bytes)
+            .expect("native error frame")
+            .expect_err("rate-limited op must be Err");
+        assert!(err.to_string().contains("rate limited"));
+        assert!(rx.try_recv().is_err(), "rate-limited op must not dispatch");
+    }
+
+    #[tokio::test]
+    async fn strict_revoked_session_closes_with_1008_and_no_dispatch() {
+        let security = Arc::new(SecurityCore::new());
+        let app = ContractInstanceId::new([7u8; 32]);
+        let principal = strict_principal(app, &security);
+        let ticket = security
+            .issue_ticket(
+                principal.clone(),
+                read_scope(&app),
+                WS_TICKET_AUDIENCE,
+                tokio::time::Instant::now(),
+            )
+            .unwrap();
+        let mut h = start_strict_ws_harness_for(security.clone(), principal).await;
+        send_auth(&mut h, ticket.expose()).await;
+        assert_eq!(read_ready(&mut h).await["type"], "ready");
+
+        let profile = crate::server::contract_security::local_profile_id();
+        let _ = security.revoke_app(&profile, &app);
+        let get = bincode::serialize(&ClientRequest::ContractOp(ContractRequest::Get {
+            key: app,
+            return_contract_code: false,
+            subscribe: false,
+            blocking_subscribe: false,
+        }))
+        .unwrap();
+        h.client
+            .send(TMessage::Binary(get.into()))
+            .await
+            .expect("send after revoke");
+        assert_eq!(read_close_code(&mut h.client).await, Some(1008));
+        assert_no_command_forwarded(&mut h);
+    }
+
+    #[test]
+    fn strict_origin_preparation_refuses_missing_security_and_bad_origin() {
+        let app = ContractInstanceId::new([3u8; 32]);
+        let origin = format!(
+            "http://{}.localhost",
+            crate::server::contract_origins::encode_host_label(&app)
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::ORIGIN,
+            origin.parse().expect("valid origin header"),
+        );
+
+        let (status, _) = prepare_strict_origin_runtime(true, &headers, Some(app), None, None)
+            .err()
+            .expect("missing security must refuse");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        let security = Arc::new(SecurityCore::new());
+        let wrong_app = ContractInstanceId::new([4u8; 32]);
+        let wrong = format!(
+            "http://{}.localhost",
+            crate::server::contract_origins::encode_host_label(&wrong_app)
+        );
+        let mut wrong_headers = headers.clone();
+        wrong_headers.insert(
+            axum::http::header::ORIGIN,
+            wrong.parse().expect("valid wrong origin header"),
+        );
+        let (status, _) = prepare_strict_origin_runtime(
+            true,
+            &wrong_headers,
+            Some(app),
+            Some(security.clone()),
+            None,
+        )
+        .err()
+        .expect("mismatched origin must refuse");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let runtime =
+            prepare_strict_origin_runtime(true, &headers, Some(app), Some(security.clone()), None)
+                .expect("valid strict prep")
+                .expect("strict runtime");
+        assert_eq!(security.sessions.pending_count(), 1);
+        drop(runtime);
+        assert_eq!(security.sessions.pending_count(), 0);
+
+        assert!(
+            prepare_strict_origin_runtime(false, &headers, Some(app), None, None)
+                .expect("strict off")
+                .is_none(),
+            "non-strict mode must not require strict state"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_strict_connection_dispatches_without_browser_session() {
+        let (tx, mut rx) = mpsc::channel::<ClientConnection>(4);
+        let mut conn = test_conn_state(EncodingProtocol::Native);
+        let app = ContractInstanceId::new([5u8; 32]);
+        let token = AuthToken::generate();
+        let out = process_client_request(
+            ClientId::next(),
+            Ok(encoded_get_op()),
+            &tx,
+            Some(&token),
+            Some(app),
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut DelegateRateLimiter::new(),
+            &mut conn,
+        )
+        .await
+        .expect("non-strict op succeeds");
+        assert!(out.is_none());
+        match rx.try_recv().expect("non-strict op must dispatch") {
+            ClientConnection::Request {
+                auth_token,
+                origin_contract,
+                ..
+            } => {
+                assert_eq!(auth_token.as_ref(), Some(&token));
+                assert_eq!(origin_contract, Some(app));
+            }
+            other => panic!("unexpected ClientConnection: {other:?}"),
+        }
     }
 }
