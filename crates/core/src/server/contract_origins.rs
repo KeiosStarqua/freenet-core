@@ -36,6 +36,7 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
@@ -286,6 +287,99 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 /// Reserved node-owned path on a contract origin for browser data cleanup.
 const RESET_PATH: &str = "/__freenet/reset";
+
+/// Reserved node-owned prefix for a one-hop cross-contract redirect: lets a
+/// user-clicked link on contract A reach contract B's own origin without the
+/// browser's cross-site Fetch Metadata confirmation blocking B.
+const RESOLVE_PATH: &str = "/__freenet/resolve/";
+const RESOLVE_TTL: Duration = Duration::from_secs(30);
+const MAX_RESOLVE_TOKENS: usize = 256;
+const MAX_RESOLVE_TARGET_BYTES: usize = 4096;
+
+#[derive(Clone)]
+struct ResolveEntry {
+    contract: ContractInstanceId,
+    target: String,
+    deadline: Instant,
+}
+
+/// Bounded single-use tickets for node-authored cross-contract redirects. Only
+/// the node mints them, so they cannot be used to bypass Fetch Metadata from
+/// another origin; they expire quickly and are lost on restart.
+#[derive(Default)]
+struct ResolveStore {
+    tokens: DashMap<String, ResolveEntry>,
+}
+
+impl ResolveStore {
+    fn mint(&self, contract: ContractInstanceId, target: String, now: Instant) -> Option<String> {
+        if target.is_empty()
+            || target.len() > MAX_RESOLVE_TARGET_BYTES
+            || !target.starts_with('/')
+            || target.starts_with("//")
+            || target.contains(['\r', '\n', '\0'])
+        {
+            return None;
+        }
+        let expired: Vec<String> = self
+            .tokens
+            .iter()
+            .filter(|entry| now >= entry.value().deadline)
+            .map(|entry| entry.key().clone())
+            .collect();
+        for key in expired {
+            self.tokens.remove(&key);
+        }
+        if self.tokens.len() >= MAX_RESOLVE_TOKENS {
+            let victim = self
+                .tokens
+                .iter()
+                .min_by_key(|entry| entry.value().deadline)
+                .map(|entry| entry.key().clone());
+            if let Some(key) = victim {
+                self.tokens.remove(&key);
+            }
+        }
+        let mut bytes = [0u8; 32];
+        // OsRng: this ticket bypasses the cross-site confirmation page once.
+        {
+            use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
+            OsRng.fill_bytes(&mut bytes);
+        }
+        let token = hex::encode(bytes);
+        self.tokens.insert(
+            token.clone(),
+            ResolveEntry {
+                contract,
+                target,
+                deadline: now + RESOLVE_TTL,
+            },
+        );
+        Some(token)
+    }
+
+    fn consume(&self, token: &str, contract: &ContractInstanceId, now: Instant) -> Option<String> {
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let (_, entry) = self.tokens.remove(token)?;
+        if now >= entry.deadline || &entry.contract != contract {
+            return None;
+        }
+        Some(entry.target)
+    }
+}
+
+fn is_user_initiated_same_origin_navigation(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("same-origin"))
+        && headers
+            .get("sec-fetch-user")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == "?1")
+}
 
 /// Largest form body accepted by the reset route.
 const MAX_RESET_BODY_BYTES: usize = 2048;
@@ -739,6 +833,7 @@ impl OriginLimiter {
 struct MiddlewareState {
     expected_port: Option<u16>,
     limiter: Arc<OriginLimiter>,
+    resolve: Arc<ResolveStore>,
 }
 
 /// Wrap the assembled router so contract-origin hosts are recognised before
@@ -780,6 +875,7 @@ fn wrap_router_with_limits(
     let state = MiddlewareState {
         expected_port,
         limiter: Arc::new(OriginLimiter::new(limits)),
+        resolve: Arc::new(ResolveStore::default()),
     };
     axum::Router::new()
         .fallback_service(inner)
@@ -936,6 +1032,19 @@ async fn contract_origin_middleware(
     if path == RESET_PATH {
         return handle_reset_request(req, contract).await;
     }
+    if let Some(token) = path.strip_prefix(RESOLVE_PATH) {
+        if req.method() != Method::GET && req.method() != Method::HEAD {
+            return method_not_allowed("GET, HEAD");
+        }
+        if token.contains('/') {
+            return error_response(StatusCode::NOT_FOUND, "Not found");
+        }
+        let Some(target) = state.resolve.consume(token, &contract, Instant::now()) else {
+            return error_response(StatusCode::NOT_FOUND, "Not found");
+        };
+        // Relative Location keeps the follow-up navigation same-origin on B.
+        return redirect(StatusCode::FOUND, &target);
+    }
     match fetch_metadata_decision(req.method(), req.headers()) {
         FetchMetadata::Allow => {}
         FetchMetadata::Confirm => return inert_confirmation_response(),
@@ -1007,9 +1116,22 @@ async fn contract_origin_middleware(
                     Some(port) if port != 80 => format!("{host}:{port}"),
                     _ => host,
                 };
+                let target_path = format!("/{rest}");
+                if is_user_initiated_same_origin_navigation(req.headers()) {
+                    if let Some(token) =
+                        state
+                            .resolve
+                            .mint(target, target_path.clone(), Instant::now())
+                    {
+                        return redirect(
+                            StatusCode::FOUND,
+                            &format!("http://{authority_text}{RESOLVE_PATH}{token}"),
+                        );
+                    }
+                }
                 return redirect(
                     StatusCode::FOUND,
-                    &format!("http://{authority_text}/{rest}"),
+                    &format!("http://{authority_text}{target_path}"),
                 );
             }
             clean_path = Some(match tail {
@@ -1055,7 +1177,6 @@ async fn contract_origin_middleware(
 mod tests {
     use super::*;
     use crate::server::contract_security::{BundleDigest, Manifest, ParsedManifest};
-    use std::time::Duration;
 
     fn id() -> ContractInstanceId {
         let mut bytes = [0u8; 32];
@@ -1324,6 +1445,109 @@ mod tests {
         assert_eq!(
             resp.headers().get(header::LOCATION).unwrap(),
             &format!("http://{other_host}/")
+        );
+    }
+
+    #[tokio::test]
+    async fn user_clicked_cross_contract_link_auto_resolves_via_single_use_hop() {
+        let contract = id();
+        let host = format!("{}:7509", contract_origin_host(&contract));
+        let other = ContractInstanceId::new([9u8; 32]);
+        let other_host = format!("{}:7509", contract_origin_host(&other));
+        let app = wrap_router(axum::Router::new().fallback(echo_rewritten));
+
+        // A real click on a same-origin legacy link on contract A: the node
+        // redirects through B's one-time resolve hop.
+        let mut req = loopback_request(
+            Method::GET,
+            &format!("/v1/contract/web/{other}/?room=abc&__sandbox=1"),
+            &host,
+        );
+        req.headers_mut()
+            .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+        req.headers_mut()
+            .insert("sec-fetch-mode", HeaderValue::from_static("navigate"));
+        req.headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        req.headers_mut()
+            .insert("sec-fetch-user", HeaderValue::from_static("?1"));
+        let (status, headers, _) = status_headers_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::FOUND);
+        let location = headers
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let prefix = format!("http://{other_host}{RESOLVE_PATH}");
+        let token = location
+            .strip_prefix(&prefix)
+            .expect("resolve hop location")
+            .to_string();
+        assert_eq!(token.len(), 64);
+
+        // The browser follows cross-site to B's resolve path: it is admitted
+        // without confirmation and redirects same-origin to the clean target.
+        let mut req = loopback_request(Method::GET, &format!("{RESOLVE_PATH}{token}"), &other_host);
+        req.headers_mut()
+            .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+        req.headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        req.headers_mut()
+            .insert("sec-fetch-user", HeaderValue::from_static("?1"));
+        let (status, headers, _) = status_headers_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(
+            headers.get(header::LOCATION).unwrap(),
+            &HeaderValue::from_static("/?room=abc")
+        );
+
+        // Same-origin follow-up serves B's page with the query intact.
+        let mut req = loopback_request(Method::GET, "/?room=abc", &other_host);
+        req.headers_mut()
+            .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+        req.headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        let (status, body) = status_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(&format!("/v1/contract/web/{other}/?room=abc")));
+
+        // Replaying the resolve hop is refused.
+        let mut req = loopback_request(Method::GET, &format!("{RESOLVE_PATH}{token}"), &other_host);
+        req.headers_mut()
+            .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+        req.headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        let (status, _) = status_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Without a user gesture (script navigation), the node keeps the plain
+        // redirect so the target still shows the Fetch Metadata confirmation.
+        let mut req = loopback_request(
+            Method::GET,
+            &format!("/v1/contract/web/{other}/?room=abc"),
+            &host,
+        );
+        req.headers_mut()
+            .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+        req.headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        let (status, headers, _) = status_headers_and_body(&app, req).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(
+            headers.get(header::LOCATION).unwrap(),
+            &format!("http://{other_host}/?room=abc")
+        );
+
+        // A resolve token minted for B is refused on another contract host.
+        let store = ResolveStore::default();
+        let now = Instant::now();
+        let token = store.mint(other, "/?room=abc".into(), now).expect("mint");
+        assert_eq!(store.consume(&token, &contract, now), None);
+        assert_eq!(
+            store.consume(&token, &other, now + RESOLVE_TTL),
+            None,
+            "expired ticket"
         );
     }
 

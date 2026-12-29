@@ -149,7 +149,13 @@ Routing on a contract host (default deny):
 - A `/v{1,2}/contract/web/<other-key>/...` on a contract host: top-level `GET`
   document navigation gets a 302 redirect to the other contract's own origin;
   resource loads (and non-document/non-GET requests) return 404. No cross-origin
-  resource redirect is allowed.
+  resource redirect is allowed. When the navigation is a user-clicked
+  same-origin link (`Sec-Fetch-Site: same-origin`, `Sec-Fetch-User: ?1`), the
+  redirect goes through a single-use, 30-second `/__freenet/resolve/<ticket>`
+  hop on the target contract's origin that redirects same-origin to the clean
+  target (sensitive query params stripped), so the cross-site redirect does not
+  land on the inert confirmation page. Non-gesture navigations keep the plain
+  redirect and its confirmation page.
 - Fetch Metadata defense in depth: `Sec-Fetch-Site` other than `same-origin` or
   `none` is normally refused with the inert node-authored 403 denial page
   (`same-site` included; missing metadata is allowed for non-browser clients but

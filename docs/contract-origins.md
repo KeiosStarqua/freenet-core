@@ -53,7 +53,11 @@ case-insensitive while the base58 contract key is not.
 - Contract-origin pages cannot reach node-wide APIs or another contract:
   paths are confined to the host's contract, and cross-contract
   `/v{1,2}/contract/web/<other>/` navigations are redirected to the target
-  contract's own origin (`http://<base32(other)>.localhost:<port>/...`).
+  contract's own origin (`http://<base32(other)>.localhost:<port>/...`). A
+  user-clicked link on another contract host auto-resolves through a
+  single-use `/__freenet/resolve/<ticket>` hop, so a stale or foreign host label
+  in front of a contract path still lands in the target app without a manual
+  confirmation click.
 - A cross-site top-level document navigation (for example clicking an app link
   on the node dashboard and following its redirect) first lands on a
   script-free node confirmation page; clicking its link reloads the same URL
